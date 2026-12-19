@@ -175,7 +175,7 @@ local DefaultConfig = {
     tpSelectedPlayer = "",
     tpFollowPlayer = false,
     antiAfk = true,
-    showHud = true,
+    showHud = false,
     autoPickTeam = true,
     autoTeamSide = "Pirates",
     autoFastMode = false,
@@ -1105,26 +1105,38 @@ task.defer(function()
                 if g.Parent and g.Parent:IsA("GuiObject") then
                     g.Parent.BackgroundTransparency = 1
                 end
+            elseif g:IsA("TextLabel") and g.Text == "W" and g.Parent and g.Parent:IsA("GuiObject") and g.Parent.Size.X.Offset <= 40 then
+                local badge = g.Parent
+                g.Visible = false
+                badge.BackgroundTransparency = 1
+                local img = badge:FindFirstChild("_PR_MiniIcon") or Instance.new("ImageLabel")
+                img.Name = "_PR_MiniIcon"
+                img.BackgroundTransparency = 1
+                img.Size = UDim2.fromScale(1, 1)
+                img.Position = UDim2.fromScale(0, 0)
+                img.ScaleType = Enum.ScaleType.Crop
+                img.Image = "rbxassetid://137542403569641"
+                img.Parent = badge
+                if not img:FindFirstChildOfClass("UICorner") then
+                    local uc = Instance.new("UICorner")
+                    uc.CornerRadius = UDim.new(0, 6)
+                    uc.Parent = img
+                end
             end
         end
     end)
 end)
 
 -- Route the old notification calls (Title / Description / Duration / Icon) to NovaUI toasts
-Notif.new = function(_, opts)
-    opts = opts or {}
-    local icon = opts.Icon
+Notif.new = function(selfOrOpts, maybeOpts)
+    local opts = maybeOpts or (type(selfOrOpts) == "table" and selfOrOpts) or {}
     local toast = {
         Type = opts.Type or "info",
-        Title = tostring(opts.Title or "Notice"),
-        Text = tostring(opts.Description or ""),
+        Title = tostring(opts.Title or "Wizard Hub"),
+        Text = tostring(opts.Description or opts.Text or ""),
         Duration = tonumber(opts.Duration) or 3,
+        Image = "rbxassetid://137542403569641",
     }
-    if type(icon) == "string" and (icon:find("rbxasset", 1, true) == 1 or icon:find("http", 1, true) == 1) then
-        toast.Image = icon
-    elseif icon ~= nil then
-        toast.Icon = icon
-    end
     pcall(function() Window:Notify(toast) end)
 end
 
@@ -3431,7 +3443,6 @@ local function serverHop(mode)
     end)
 end
 State.ui.antiAfk = _PR_UI.SetLeft:NewToggle({ Title = "Anti-AFK", Default = Config.antiAfk, Callback = function(v) Config.antiAfk = v end })
-State.ui.showHud = _PR_UI.SetLeft:NewToggle({ Title = "Show Status HUD", Default = Config.showHud, Callback = function(v) Config.showHud = v end })
 State.ui.autoPickTeam = _PR_UI.SetLeft:NewToggle({
     Title = "Auto Pick Team (On Join)",
     Default = Config.autoPickTeam,
@@ -3558,24 +3569,6 @@ hudGui.ResetOnSpawn = false
 hudGui.IgnoreGuiInset = true
 hudGui.Parent = GuiRoot
 
-local hudLbl = Instance.new("TextLabel")
-hudLbl.BackgroundColor3 = Color3.fromRGB(12, 16, 22)
-hudLbl.BackgroundTransparency = 0.25
-hudLbl.BorderSizePixel = 0
-hudLbl.Position = UDim2.new(0, 12, 1, -34)
-hudLbl.Size = UDim2.new(0, 0, 0, 24)
-hudLbl.AutomaticSize = Enum.AutomaticSize.X
-hudLbl.Font = Enum.Font.Code
-hudLbl.TextSize = 13
-hudLbl.TextColor3 = Color3.fromRGB(220, 235, 255)
-hudLbl.TextXAlignment = Enum.TextXAlignment.Left
-hudLbl.Parent = hudGui
-local hudPad = Instance.new("UIPadding", hudLbl)
-hudPad.PaddingLeft = UDim.new(0, 8)
-hudPad.PaddingRight = UDim.new(0, 8)
-local hudCorner = Instance.new("UICorner", hudLbl)
-hudCorner.CornerRadius = UDim.new(0, 4)
-
 -- =====================================================================
 --  Runtime Loops (Farm, Attack, Buso, Stats)
 -- =====================================================================
@@ -3599,16 +3592,16 @@ do (function()
     local trackedFruit = nil
     local trackedFruitAt = 0
     local MOB_STRIKE_STEPS = {
-        { y = 7.2, z = 2.0 },
-        { y = 6.5, z = 1.8 },
-        { y = 5.8, z = 1.5 },
-        { y = 5.0, z = 1.2 },
+        { y = 8.8, z = 2.0 },
+        { y = 8.4, z = 1.9 },
+        { y = 7.8, z = 1.7 },
+        { y = 7.2, z = 1.5 },
     }
     local BOSS_STRIKE_STEPS = {
-        { y = 8.2, z = 2.2 },
-        { y = 7.4, z = 2.0 },
-        { y = 6.6, z = 1.8 },
-        { y = 5.8, z = 1.5 },
+        { y = 9.8, z = 2.3 },
+        { y = 9.2, z = 2.1 },
+        { y = 8.6, z = 1.9 },
+        { y = 8.0, z = 1.7 },
     }
     local PVP_STRIKE_STEPS = {
         { y = 7.4, z = 1.6 },
@@ -3844,11 +3837,11 @@ do (function()
         end
     end
 
-    local HOVER_HEIGHT = 7.2
+    local HOVER_HEIGHT = 8.8
     local TWEEN_SPEED = 640
     local LONG_TWEEN_SPEED = 460
     local SNAP_DIST = 1800
-    local ATTACK_DELAY = 0.13
+    local ATTACK_DELAY = 0.08
     local toolLastHit = setmetatable({}, { __mode = "k" })
     local toolCombo = setmetatable({}, { __mode = "k" })
     local lastSwapHit = 0
@@ -3899,7 +3892,7 @@ do (function()
     local toolM1Config = setmetatable({}, { __mode = "k" })
     local toolM1State = setmetatable({}, { __mode = "k" })
     local toolM1Watched = setmetatable({}, { __mode = "k" })
-    local M1_BURST_GAP = 0.13
+    local M1_BURST_GAP = 0.06
 
     local function isConfiguredM1Tool(tool)
         if not tool or not tool:IsA("Tool") then return false end
@@ -3985,13 +3978,8 @@ do (function()
         dbg.swordHint = swordHint
         dbg.t = os.clock()
         st.lastAt = now
-        if idx >= maxC then
-            st.combo = 0
-            st.nextAt = now + ((cfg and cfg.comboCooldown) or 0.6) + 0.02
-        else
-            st.combo = idx
-            st.nextAt = now + M1_BURST_GAP
-        end
+        st.combo = (idx >= maxC) and 0 or idx
+        st.nextAt = now + M1_BURST_GAP
         return true
     end
 
@@ -4381,7 +4369,7 @@ do (function()
             toolCombo[tool] = c
             return true
         end
-        local reqDelay = isFruitM1 and 0.12 or (isCombat and ATTACK_DELAY or (isRemM1Style and 0.508 or 0.14))
+        local reqDelay = isFruitM1 and 0.10 or (isCombat and ATTACK_DELAY or (isRemM1Style and 0.13 or 0.10))
         if (now - lastAttack) < reqDelay then return false end
         lastAttack = now
         toolLastHit[tool] = now
@@ -6037,14 +6025,6 @@ end))
 
 table.insert(State.conns, RunService.RenderStepped:Connect(function()
     if not State.alive then return end
-    hudLbl.Visible = Config.showHud
-    if Config.showHud then
-        local ch = LocalPlayer.Character
-        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-        local posTxt = hrp and string.format("%.0f, %.0f, %.0f", hrp.Position.X, hrp.Position.Y, hrp.Position.Z) or "-"
-        local candyTxt = (State.candies ~= nil) and string.format(" | Candies: %d", State.candies) or ""
-        hudLbl.Text = string.format("Wizard Hub | Lv.%d%s | %s | Pos: %s", State.level or 1, candyTxt, State.statusText, posTxt)
-    end
 
     local useBox = Config.playerEsp and (Config.espBodyMode == "2D Box" or Config.espBodyMode == "Box + Neon")
     local cam = workspace.CurrentCamera
