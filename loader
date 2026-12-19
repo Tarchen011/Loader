@@ -1,0 +1,1 @@
+loadstring(game:HttpGet("https://raw.githubusercontent.com/Tarchen011/Loader/refs/heads/main/project"))()
