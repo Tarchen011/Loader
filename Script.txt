@@ -1,0 +1,2240 @@
+-- Anime Clicker / Fighter Simulator Script using NovaUI
+-- Features: Auto Click, Auto Attack, Auto Summon, Auto Fuse,
+--           Auto Equip Best, Auto Sell, Auto Lock, Stats HUD, Session Stats
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+
+local LocalPlayer = Players.LocalPlayer
+local ClickAttack = ReplicatedStorage:WaitForChild("ClickAttack")
+local BossAttack = ReplicatedStorage:WaitForChild("BossAttack")
+local SummonRF = ReplicatedStorage:WaitForChild("SummonRF")
+local PetAction = ReplicatedStorage:WaitForChild("PetAction")
+local GachaData = require(ReplicatedStorage:WaitForChild("SharedList"):WaitForChild("Modules"):WaitForChild("GachaData"))
+
+-- Cleanup previous instance if re-executed
+local env = (getgenv and getgenv()) or _G
+if type(env._AnimeClickerCleanup) == "function" then
+	pcall(env._AnimeClickerCleanup)
+end
+
+local NovaUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/Tarchen011/NovaUI/main/NovaUI.luau"))()
+
+local Window = NovaUI:CreateWindow({
+	Title = "Anime Hub",
+	Subtitle = "Auto · Fuse · Equip · Sell · Lock · Stats",
+	ToggleKey = Enum.KeyCode.RightShift,
+	Config = "novaui/anime_hub.json",
+	Theme = "midnight",
+	MaxToasts = 4,
+})
+
+-- Constants & Mappings
+local MIN_CLICK_DELAY = 0.1 -- game's AutoClickClient rejects clicks faster than 0.1s
+local ATTACK_RETRY_COOLDOWN = 0.35
+local FUSE_RETRY_COOLDOWN = 0.5
+
+local BANNER_MAP = {
+	["Dragon Ball (80)"] = "dragon",
+	["Naruto (300)"] = "naruto",
+	["JoJo (2,500)"] = "jojo",
+	["Natal (80 Candy)"] = "natal",
+}
+local BANNER_ITEMS = { "Dragon Ball (80)", "Naruto (300)", "JoJo (2,500)", "Natal (80 Candy)" }
+
+local RARITY_ITEMS = {
+	"Common",
+	"Rare",
+	"Epic",
+	"Legendary",
+	"Mythic",
+	"Instinct",
+	"Special",
+	"Christmas",
+}
+local RARITY_LABEL_TO_RANK = {
+	["Common"] = 1,
+	["Rare"] = 2,
+	["Epic"] = 3,
+	["Legendary"] = 4,
+	["Mythic"] = 5,
+	["Instinct"] = 6,
+	["Special"] = 7,
+	["Christmas"] = 8,
+}
+local RANK_TO_SHORT = {
+	[1] = "Common",
+	[2] = "Rare",
+	[3] = "Epic",
+	[4] = "Legendary",
+	[5] = "Mythic",
+	[6] = "Instinct",
+	[7] = "Special",
+	[8] = "Christmas",
+}
+
+-- Target pet dropdown is built from static fighter data (never goes stale when the bag changes).
+-- At fuse time the species is resolved live against the current bag; "auto" picks the highest-level pet.
+local AUTO_TARGET_LABEL = "Auto (highest level pet)"
+local SPECIES_LABEL_TO_ID = { [AUTO_TARGET_LABEL] = "auto" }
+local SPECIES_ITEMS = { AUTO_TARGET_LABEL }
+do
+	local entries = {}
+	for id, info in pairs(GachaData.byId or {}) do
+		if type(info) == "table" and info.available ~= false then
+			table.insert(entries, {
+				id = id,
+				name = tostring(info.name or id),
+				rank = info.rank or 1,
+			})
+		end
+	end
+	table.sort(entries, function(a, b)
+		if a.rank ~= b.rank then
+			return a.rank > b.rank
+		end
+		if a.name ~= b.name then
+			return a.name < b.name
+		end
+		return a.id < b.id
+	end)
+	for _, entry in ipairs(entries) do
+		local label = string.format("%s (%s)", entry.name, RANK_TO_SHORT[entry.rank] or ("Rank " .. tostring(entry.rank)))
+		if SPECIES_LABEL_TO_ID[label] ~= nil then
+			label = label .. " · " .. entry.id
+		end
+		SPECIES_LABEL_TO_ID[label] = entry.id
+		table.insert(SPECIES_ITEMS, label)
+	end
+end
+
+-- State
+local running = true
+local state = {
+	autoClick = false,
+	clickDelay = 0.10,
+
+	autoAttack = false,
+
+	autoSummon = false,
+	summonBanner = "dragon",
+	summonAmount = "Auto",
+	summonDelay = 0.50,
+
+	autoFuse = false,
+	keepShiny = true,
+	fuseTargetSpecies = "auto",
+	fuseRanks = { [1] = true, [2] = true },
+	fuseDelay = 1.50,
+	lastFuseMsg = "",
+
+	autoEquip = false,
+	equipDelay = 1.5,
+	lastEquipMsg = "",
+
+	autoSell = false,
+	sellKeepShiny = true,
+	sellRanks = { [1] = true, [2] = true },
+	sellDelay = 2.0,
+	lastSellMsg = "",
+
+	autoLock = false,
+	lockShiny = true,
+	lockRanks = { [4] = true, [5] = true, [6] = true, [7] = true, [8] = true },
+	lockDelay = 1.0,
+	lastLockMsg = "",
+
+	autoStopFull = true,
+	bagFullNotified = false,
+
+	statsHud = true,
+	lastProfileMsg = "",
+}
+
+local PROFILES_PATH = "novaui/anime_hub_profiles.json"
+
+local session = {
+	startedAt = os.clock(),
+	baseYenEarned = nil,
+	baseKills = nil,
+	summons = 0,
+	fuses = 0,
+}
+
+local currentTarget = nil
+local lastFuseAttempt = 0
+local fuseStatusLabel = nil
+local equipStatusLabel = nil
+local sellStatusLabel = nil
+local lockStatusLabel = nil
+local summonToggleControl = nil
+local statsGui = nil
+local statsFrame = nil
+local statsLabel = nil
+local fpsConn = nil
+local profileNameInput = nil
+local profileStatusLabel = nil
+local profiles = {}
+local selectedProfile = nil
+local profileTemplate = nil
+local profileDropWrapper = nil
+local profileDropCard = nil
+local profileDropList = nil
+local profileDropScroll = nil
+local profileDropEmpty = nil
+local profileDropNameLabel = nil
+local profileDropValueLabel = nil
+local profileDropArrow = nil
+local profileDropRows = {}
+local profileDropOpen = false
+local profileDropTextColor = Color3.fromRGB(240, 240, 248)
+local profileDropMutedColor = Color3.fromRGB(170, 170, 185)
+local refreshProfileDropdown = nil
+
+-- Helpers
+local function getRoot()
+	local char = LocalPlayer.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getTargetRoot(model)
+	if not model or not model.Parent then
+		return nil
+	end
+	return model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+end
+
+local function isAttacking()
+	return LocalPlayer:GetAttribute("Attacking") == true
+end
+
+local function isDataReady()
+	return LocalPlayer:GetAttribute("PetsLoaded") == true
+		and LocalPlayer:GetAttribute("DataState") == "Ready"
+end
+
+local function isTargetAlive(model)
+	if typeof(model) ~= "Instance" or not model:IsA("Model") then
+		return false
+	end
+	if not model:IsDescendantOf(workspace) then
+		return false
+	end
+	if model:GetAttribute("Alive") ~= true then
+		return false
+	end
+	local hp = model:FindFirstChild("Health")
+	if hp and hp:IsA("ValueBase") and hp.Value <= 0 then
+		return false
+	end
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if hum and hum.Health <= 0 then
+		return false
+	end
+	return getTargetRoot(model) ~= nil
+end
+
+local function findNearestTarget()
+	local myRoot = getRoot()
+	if not myRoot then
+		return nil
+	end
+
+	local bestModel = nil
+	local bestDist = math.huge
+
+	for _, model in ipairs(CollectionService:GetTagged("Alvo")) do
+		if isTargetAlive(model) then
+			local targetRoot = getTargetRoot(model)
+			if targetRoot then
+				local dist = (targetRoot.Position - myRoot.Position).Magnitude
+				if dist < bestDist then
+					bestDist = dist
+					bestModel = model
+				end
+			end
+		end
+	end
+
+	return bestModel
+end
+
+local function readPets()
+	local raw = LocalPlayer:GetAttribute("PetsJson")
+	if type(raw) ~= "string" or raw == "" then
+		return {}
+	end
+	local ok, decoded = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if ok and type(decoded) == "table" then
+		return decoded
+	end
+	return {}
+end
+
+local function isShinyPet(pet, info)
+	if pet.s == 1 or pet.shiny == true then
+		return true
+	end
+	if info and info.shiny == true then
+		return true
+	end
+	if type(pet.f) == "string" and pet.f:lower():find("shiny") then
+		return true
+	end
+	return false
+end
+
+local function isBetterTarget(a, b)
+	if b == nil then
+		return true
+	end
+	local al, bl = a.l or 1, b.l or 1
+	if al ~= bl then
+		return al > bl
+	end
+	return (a.x or 0) > (b.x or 0)
+end
+
+local function resolveTargetPet(pets)
+	local best = nil
+	for _, pet in ipairs(pets) do
+		if state.fuseTargetSpecies == "auto" or pet.f == state.fuseTargetSpecies then
+			if isBetterTarget(pet, best) then
+				best = pet
+			end
+		end
+	end
+	return best
+end
+
+local function computeFuse(pets)
+	local target = resolveTargetPet(pets)
+	local sacrifices = {}
+	if not target then
+		return nil, sacrifices
+	end
+
+	for _, pet in ipairs(pets) do
+		if pet.u ~= target.u and pet.k ~= 1 and pet.e ~= 1 then
+			local info = GachaData.byId and GachaData.byId[pet.f]
+			local rank = info and info.rank
+			if rank and state.fuseRanks[rank] and not (state.keepShiny and isShinyPet(pet, info)) then
+				table.insert(sacrifices, pet.u)
+			end
+		end
+	end
+
+	return target, sacrifices
+end
+
+local function buildStatusText()
+	local pets = readPets()
+	if #pets == 0 then
+		return "Bag is empty — summon some pets first."
+	end
+
+	local target, sacrifices = computeFuse(pets)
+	if not target then
+		local info = GachaData.byId and GachaData.byId[state.fuseTargetSpecies]
+		local wanted = info and info.name or tostring(state.fuseTargetSpecies)
+		return string.format("Target: %s (not owned yet)\nFuse material ready: 0", wanted)
+	end
+
+	local info = GachaData.byId and GachaData.byId[target.f]
+	local name = target.n or (info and info.name) or tostring(target.f)
+	local rarity = RANK_TO_SHORT[(info and info.rank) or 1] or ("Rank " .. tostring(info and info.rank or 1))
+	local tags = {}
+	if isShinyPet(target, info) then
+		table.insert(tags, "Shiny")
+	end
+	if target.e == 1 then
+		table.insert(tags, "Equipped")
+	end
+	if target.k == 1 then
+		table.insert(tags, "Locked")
+	end
+	local tagStr = (#tags > 0) and (" [" .. table.concat(tags, ", ") .. "]") or ""
+	local targetLine = string.format(
+		"Target: Lv.%d %s (%s)%s · %s",
+		target.l or 1,
+		name,
+		rarity,
+		tagStr,
+		string.sub(tostring(target.u or ""), 1, 6)
+	)
+
+	local matLine = string.format("Fuse material ready: %d pet(s)", #sacrifices)
+	if #sacrifices == 0 then
+		local locked, equipped, shiny = 0, 0, 0
+		for _, pet in ipairs(pets) do
+			if pet.u ~= target.u then
+				local petInfo = GachaData.byId and GachaData.byId[pet.f]
+				if pet.k == 1 then
+					locked += 1
+				end
+				if pet.e == 1 then
+					equipped += 1
+				end
+				if state.keepShiny and isShinyPet(pet, petInfo) then
+					shiny += 1
+				end
+			end
+		end
+		local skipped = {}
+		if locked > 0 then
+			table.insert(skipped, locked .. " locked")
+		end
+		if equipped > 0 then
+			table.insert(skipped, equipped .. " equipped")
+		end
+		if shiny > 0 then
+			table.insert(skipped, shiny .. " shiny")
+		end
+		if #skipped > 0 then
+			matLine ..= " — skipped: " .. table.concat(skipped, ", ")
+		end
+	end
+
+	local lines = { targetLine, matLine }
+	if state.lastFuseMsg ~= "" then
+		table.insert(lines, state.lastFuseMsg)
+	end
+	return table.concat(lines, "\n")
+end
+
+local function refreshFuseStatus()
+	if fuseStatusLabel then
+		fuseStatusLabel.Text = buildStatusText()
+	end
+end
+
+local function formatNum(value)
+	local n = tonumber(value) or 0
+	local negative = n < 0
+	n = math.floor(math.abs(n) + 0.5)
+	local formatted = tostring(n):reverse():gsub("(%d%d%d)", "%1,"):reverse()
+	if formatted:sub(1, 1) == "," then
+		formatted = formatted:sub(2)
+	end
+	return (negative and "-" or "") .. formatted
+end
+
+local function formatDuration(seconds)
+	local total = math.max(0, math.floor(seconds))
+	local h = math.floor(total / 3600)
+	local m = math.floor((total % 3600) / 60)
+	local s = total % 60
+	if h > 0 then
+		return string.format("%dh %02dm %02ds", h, m, s)
+	end
+	return string.format("%dm %02ds", m, s)
+end
+
+local function petLabel(pet)
+	local info = GachaData.byId and GachaData.byId[pet.f]
+	local name = pet.n or (info and info.name) or tostring(pet.f)
+	local label = string.format("%s Lv.%d", tostring(name), pet.l or 1)
+	if isShinyPet(pet, info) and not tostring(name):lower():find("shiny") then
+		label ..= " ✦"
+	end
+	return label
+end
+
+-- Auto Equip Best: rank first, then level, then shiny, then XP
+local function comparePetsForEquip(a, b)
+	local ai = GachaData.byId and GachaData.byId[a.f]
+	local bi = GachaData.byId and GachaData.byId[b.f]
+	local ar, br = (ai and ai.rank) or 1, (bi and bi.rank) or 1
+	if ar ~= br then
+		return ar > br
+	end
+	local al, bl = a.l or 1, b.l or 1
+	if al ~= bl then
+		return al > bl
+	end
+	local as = isShinyPet(a, ai) and 1 or 0
+	local bs = isShinyPet(b, bi) and 1 or 0
+	if as ~= bs then
+		return as > bs
+	end
+	local ax, bx = a.x or 0, b.x or 0
+	if ax ~= bx then
+		return ax > bx
+	end
+	return tostring(a.u) < tostring(b.u)
+end
+
+local function computeEquipPlan(pets)
+	local maxEq = tonumber(LocalPlayer:GetAttribute("MaxEquipped")) or 3
+	local sorted = {}
+	for _, pet in ipairs(pets) do
+		table.insert(sorted, pet)
+	end
+	table.sort(sorted, comparePetsForEquip)
+	local desired = {}
+	local desiredList = {}
+	for i = 1, math.min(maxEq, #sorted) do
+		desired[sorted[i].u] = sorted[i]
+		table.insert(desiredList, sorted[i])
+	end
+	local toUnequip, toEquip = {}, {}
+	for _, pet in ipairs(pets) do
+		if pet.e == 1 and not desired[pet.u] then
+			table.insert(toUnequip, pet)
+		end
+	end
+	for _, pet in ipairs(desiredList) do
+		if pet.e ~= 1 then
+			table.insert(toEquip, pet)
+		end
+	end
+	return desiredList, toUnequip, toEquip, maxEq
+end
+
+local function buildEquipStatusText()
+	local pets = readPets()
+	if #pets == 0 then
+		return "Bag is empty — nothing to equip."
+	end
+	local desiredList, toUnequip, toEquip, maxEq = computeEquipPlan(pets)
+	local equipped = {}
+	for _, pet in ipairs(pets) do
+		if pet.e == 1 then
+			table.insert(equipped, petLabel(pet))
+		end
+	end
+	local best = {}
+	for _, pet in ipairs(desiredList) do
+		table.insert(best, petLabel(pet))
+	end
+	local lines = {
+		string.format("Equipped (%d/%d): %s", #equipped, maxEq, #equipped > 0 and table.concat(equipped, ", ") or "none"),
+		"Best in bag: " .. (#best > 0 and table.concat(best, ", ") or "none"),
+	}
+	if #toUnequip > 0 or #toEquip > 0 then
+		table.insert(lines, string.format("Pending swap: %d out, %d in", #toUnequip, #toEquip))
+	else
+		table.insert(lines, "Optimal — no swap needed ✓")
+	end
+	if state.lastEquipMsg ~= "" then
+		table.insert(lines, state.lastEquipMsg)
+	end
+	return table.concat(lines, "\n")
+end
+
+local function refreshEquipStatus()
+	if equipStatusLabel then
+		equipStatusLabel.Text = buildEquipStatusText()
+	end
+end
+
+-- Auto Lock: protect selected rarities and (optionally) shiny pets
+local function shouldLockPet(pet, info)
+	local i = info or (GachaData.byId and GachaData.byId[pet.f])
+	local rank = (i and i.rank) or 1
+	if state.lockRanks[rank] then
+		return true
+	end
+	if state.lockShiny and isShinyPet(pet, i) then
+		return true
+	end
+	return false
+end
+
+local function computeLockPlan(pets)
+	local list = {}
+	for _, pet in ipairs(pets) do
+		if pet.k ~= 1 and shouldLockPet(pet) then
+			table.insert(list, pet)
+		end
+	end
+	return list
+end
+
+local function buildLockStatusText()
+	local pets = readPets()
+	if #pets == 0 then
+		return "Bag is empty."
+	end
+	local list = computeLockPlan(pets)
+	local locked = 0
+	for _, pet in ipairs(pets) do
+		if pet.k == 1 then
+			locked += 1
+		end
+	end
+	local lines = {
+		string.format("Unlocked pets to protect: %d · Locked now: %d/%d", #list, locked, #pets),
+	}
+	if state.lastLockMsg ~= "" then
+		table.insert(lines, state.lastLockMsg)
+	end
+	return table.concat(lines, "\n")
+end
+
+local function refreshLockStatus()
+	if lockStatusLabel then
+		lockStatusLabel.Text = buildLockStatusText()
+	end
+end
+
+-- Auto Sell: sell unlocked, unequipped pets of selected rarities.
+-- Pets reserved by Auto Lock, Auto Fuse, Keep Shiny or the chosen fuse target are never sold.
+local function computeSellPlan(pets)
+	local list = {}
+	local total = 0
+	local fuseTarget = resolveTargetPet(pets)
+	for _, pet in ipairs(pets) do
+		local info = GachaData.byId and GachaData.byId[pet.f]
+		local rank = (info and info.rank) or 1
+		local sellable = pet.k ~= 1 and pet.e ~= 1 and info ~= nil and state.sellRanks[rank] == true
+		if sellable and state.sellKeepShiny and isShinyPet(pet, info) then
+			sellable = false
+		end
+		if sellable and state.autoLock and shouldLockPet(pet, info) then
+			sellable = false
+		end
+		if sellable and state.autoFuse and state.fuseRanks[rank] and not (state.keepShiny and isShinyPet(pet, info)) then
+			sellable = false
+		end
+		if sellable and fuseTarget and pet.u == fuseTarget.u then
+			sellable = false
+		end
+		if sellable and state.fuseTargetSpecies ~= "auto" and pet.f == state.fuseTargetSpecies then
+			sellable = false
+		end
+		if sellable then
+			table.insert(list, pet)
+			if GachaData.sellValue then
+				local okValue, value = pcall(GachaData.sellValue, info, pet.l or 1)
+				if okValue and type(value) == "number" then
+					total += value
+				end
+			end
+		end
+	end
+	return list, total
+end
+
+local function buildSellStatusText()
+	local pets = readPets()
+	if #pets == 0 then
+		return "Bag is empty."
+	end
+	local list, total = computeSellPlan(pets)
+	local lines = {
+		string.format("Ready to sell: %d pet(s) ≈ ¥%s", #list, formatNum(total)),
+	}
+	local hints = {}
+	if state.autoFuse then
+		table.insert(hints, "Auto Fuse on: fuse rarities reserved")
+	end
+	if state.autoLock then
+		table.insert(hints, "Auto Lock on: protected pets reserved")
+	end
+	table.insert(hints, "locked/equipped/shiny/reserved skipped")
+	table.insert(lines, table.concat(hints, " · "))
+	if state.lastSellMsg ~= "" then
+		table.insert(lines, state.lastSellMsg)
+	end
+	return table.concat(lines, "\n")
+end
+
+local function refreshSellStatus()
+	if sellStatusLabel then
+		sellStatusLabel.Text = buildSellStatusText()
+	end
+end
+
+-- Profiles: named snapshots of all control values stored in novaui/anime_hub_profiles.json
+local PROFILE_EXCLUDED_KEYS = {
+	["Settings/ProfileName"] = true,
+}
+
+local function trimText(text)
+	local s = tostring(text or "")
+	return (s:match("^%s*(.-)%s*$")) or ""
+end
+
+local function loadProfilesStore()
+	profiles = {}
+	selectedProfile = nil
+	if type(isfile) ~= "function" or type(readfile) ~= "function" then
+		return
+	end
+	local okExists, exists = pcall(isfile, PROFILES_PATH)
+	if not okExists or not exists then
+		return
+	end
+	local okRead, raw = pcall(readfile, PROFILES_PATH)
+	if not okRead or type(raw) ~= "string" or raw == "" then
+		return
+	end
+	local okDecode, data = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	local storedSelected = nil
+	if okDecode and type(data) == "table" and type(data.Profiles) == "table" then
+		for name, snapshot in pairs(data.Profiles) do
+			if type(name) == "string" and type(snapshot) == "table" and type(snapshot.Controls) == "table" then
+				profiles[name] = snapshot
+			end
+		end
+		if type(data.Selected) == "string" and profiles[data.Selected] ~= nil then
+			storedSelected = data.Selected
+		end
+	end
+	selectedProfile = storedSelected or (profiles["default"] ~= nil and "default" or nil)
+	if selectedProfile == nil then
+		for name in pairs(profiles) do
+			if selectedProfile == nil or name < selectedProfile then
+				selectedProfile = name
+			end
+		end
+	end
+end
+
+local function saveProfilesStore()
+	if type(writefile) ~= "function" then
+		return false, "writefile is not available"
+	end
+	pcall(function()
+		if type(isfolder) == "function" and type(makefolder) == "function" then
+			if not isfolder("novaui") then
+				makefolder("novaui")
+			end
+		end
+	end)
+	local okEncode, json = pcall(function()
+		return HttpService:JSONEncode({ Version = 1, Profiles = profiles, Selected = selectedProfile })
+	end)
+	if not okEncode then
+		return false, tostring(json)
+	end
+	local okWrite, writeErr = pcall(writefile, PROFILES_PATH, json)
+	if not okWrite then
+		return false, tostring(writeErr)
+	end
+	return true, nil
+end
+
+local function captureControlSnapshot()
+	local values = {}
+	for _, entry in ipairs(Window.Controls or {}) do
+		if entry.Key and not PROFILE_EXCLUDED_KEYS[entry.Key] then
+			local ok, value = pcall(function()
+				return entry.Control:Get()
+			end)
+			if ok then
+				if entry.Kind == "keybind" then
+					if value ~= nil then
+						local okName, keyName = pcall(function()
+							return value.Name
+						end)
+						value = (okName and type(keyName) == "string") and keyName or false
+					else
+						value = false
+					end
+				elseif entry.Kind == "color" then
+					if typeof(value) == "Color3" then
+						value = { r = value.R, g = value.G, b = value.B }
+					end
+				elseif entry.Kind == "multi" then
+					if type(value) == "table" then
+						local arr = {}
+						for i, v in ipairs(value) do
+							arr[i] = v
+						end
+						value = arr
+					end
+				end
+				values[entry.Key] = value
+			end
+		end
+	end
+	return {
+		Controls = values,
+		Theme = Window.ThemeName,
+		SavedAt = os.time(),
+	}
+end
+
+local function sortedProfileNames()
+	local names = {}
+	for name in pairs(profiles) do
+		table.insert(names, name)
+	end
+	table.sort(names)
+	return names
+end
+
+local function refreshProfileStatus()
+	if profileStatusLabel then
+		local names = sortedProfileNames()
+		local lines = {}
+		if #names == 0 then
+			lines[1] = "No profiles saved yet. Type a new name above and press Save Profile."
+		else
+			lines[1] = string.format("Saved profiles (%d): %s", #names, table.concat(names, ", "))
+		end
+		if selectedProfile and profiles[selectedProfile] then
+			table.insert(lines, "Selected in dropdown: " .. selectedProfile)
+		end
+		if state.lastProfileMsg ~= "" then
+			table.insert(lines, state.lastProfileMsg)
+		end
+		profileStatusLabel.Text = table.concat(lines, "\n")
+	end
+end
+
+local function applyProfileSnapshot(snapshot)
+	local applied = 0
+	for _, entry in ipairs(Window.Controls or {}) do
+		if entry.Key and not PROFILE_EXCLUDED_KEYS[entry.Key] then
+			local value = snapshot.Controls[entry.Key]
+			if value ~= nil then
+				local ok = pcall(function()
+					entry.Control:Set(value)
+				end)
+				if ok then
+					applied += 1
+				end
+			end
+		end
+	end
+	refreshFuseStatus()
+	refreshEquipStatus()
+	refreshSellStatus()
+	refreshLockStatus()
+	pcall(function()
+		Window:SaveConfig()
+	end)
+	return applied
+end
+
+-- Dynamic profile dropdown UI helpers
+local refreshProfileDropdown -- assigned after its helpers
+
+local function updateProfileDropLabel()
+	if not profileDropCard or not profileDropValueLabel then
+		return
+	end
+	if selectedProfile and profiles[selectedProfile] then
+		profileDropValueLabel.Text = selectedProfile
+		profileDropValueLabel.TextColor3 = profileDropTextColor
+	else
+		local count = 0
+		for _ in pairs(profiles) do
+			count += 1
+		end
+		profileDropValueLabel.Text = count > 0 and "Select profile..." or "No profiles"
+		profileDropValueLabel.TextColor3 = profileDropMutedColor
+	end
+	if profileDropArrow then
+		profileDropArrow.Text = profileDropOpen and "▲" or "▼"
+	end
+end
+
+local function restyleProfileDropdown()
+	if not profileDropCard then
+		return
+	end
+	local template = profileTemplate
+	if template then
+		profileDropCard.BackgroundColor3 = template.BackgroundColor3
+		profileDropCard.BackgroundTransparency = template.BackgroundTransparency
+		local tCorner = template:FindFirstChildOfClass("UICorner")
+		local cCorner = profileDropCard:FindFirstChildOfClass("UICorner")
+		if tCorner and cCorner then
+			cCorner.CornerRadius = tCorner.CornerRadius
+		end
+		local tStroke = template:FindFirstChildOfClass("UIStroke")
+		local cStroke = profileDropCard:FindFirstChildOfClass("UIStroke")
+		if tStroke and cStroke then
+			cStroke.Color = tStroke.Color
+			cStroke.Transparency = tStroke.Transparency
+			cStroke.Thickness = tStroke.Thickness
+		end
+		local primary, secondary
+		for _, d in ipairs(template:GetDescendants()) do
+			if d:IsA("TextLabel") then
+				if d.TextSize >= 13 and not primary then
+					primary = d
+				elseif d.TextSize < 13 and not secondary then
+					secondary = d
+				end
+			end
+		end
+		if primary then
+			profileDropTextColor = primary.TextColor3
+			profileDropNameLabel.TextColor3 = primary.TextColor3
+			profileDropNameLabel.FontFace = primary.FontFace
+			profileDropValueLabel.FontFace = primary.FontFace
+		end
+		if secondary then
+			profileDropMutedColor = secondary.TextColor3
+			profileDropArrow.TextColor3 = secondary.TextColor3
+			if profileDropEmpty then
+				profileDropEmpty.TextColor3 = secondary.TextColor3
+			end
+		end
+		if profileDropList then
+			profileDropList.BackgroundColor3 = profileDropCard.BackgroundColor3:Lerp(Color3.new(0, 0, 0), 0.22)
+			local lStroke = profileDropList:FindFirstChildOfClass("UIStroke")
+			if lStroke and tStroke then
+				lStroke.Color = tStroke.Color
+				lStroke.Transparency = tStroke.Transparency
+			end
+		end
+		for _, row in ipairs(profileDropRows) do
+			row.Label.TextColor3 = profileDropTextColor
+			row.Label.FontFace = primary and primary.FontFace or row.Label.FontFace
+			if row.Check then
+				row.Check.TextColor3 = profileDropTextColor
+			end
+		end
+	end
+	updateProfileDropLabel()
+end
+
+local function selectProfile(name)
+	if name ~= nil and profiles[name] == nil then
+		name = nil
+	end
+	local changed = selectedProfile ~= name
+	selectedProfile = name
+	if changed then
+		saveProfilesStore()
+	end
+	if refreshProfileDropdown then
+		refreshProfileDropdown()
+	end
+end
+
+local function rebuildProfileDropList()
+	if not profileDropScroll then
+		return
+	end
+	for _, row in ipairs(profileDropRows) do
+		row.Button:Destroy()
+	end
+	profileDropRows = {}
+	local names = sortedProfileNames()
+	if profileDropEmpty then
+		profileDropEmpty.Visible = (#names == 0)
+		profileDropEmpty.LayoutOrder = 1
+	end
+	for i, name in ipairs(names) do
+		local rowBtn = Instance.new("TextButton")
+		rowBtn.Name = "ProfileRow_" .. tostring(i)
+		rowBtn.Parent = profileDropScroll
+		rowBtn.Size = UDim2.new(1, -2, 0, 30)
+		rowBtn.LayoutOrder = i + 1
+		rowBtn.BackgroundColor3 = profileDropCard and profileDropCard.BackgroundColor3 or Color3.fromRGB(30, 32, 50)
+		rowBtn.BackgroundTransparency = 1
+		rowBtn.BorderSizePixel = 0
+		rowBtn.AutoButtonColor = false
+		rowBtn.Text = ""
+		rowBtn.ZIndex = 14
+
+		local label = Instance.new("TextLabel")
+		label.Parent = rowBtn
+		label.Position = UDim2.fromOffset(10, 0)
+		label.Size = UDim2.new(1, -34, 1, 0)
+		label.BackgroundTransparency = 1
+		label.Text = name
+		label.Font = Enum.Font.GothamMedium
+		label.TextSize = 12
+		label.TextColor3 = profileDropTextColor
+		label.TextXAlignment = Enum.TextXAlignment.Left
+		label.TextTruncate = Enum.TextTruncate.AtEnd
+		label.ZIndex = 15
+
+		local check = Instance.new("TextLabel")
+		check.Parent = rowBtn
+		check.AnchorPoint = Vector2.new(1, 0.5)
+		check.Position = UDim2.new(1, -10, 0.5, 0)
+		check.Size = UDim2.fromOffset(18, 18)
+		check.BackgroundTransparency = 1
+		check.Text = "✓"
+		check.Font = Enum.Font.GothamBold
+		check.TextSize = 12
+		check.TextColor3 = profileDropTextColor
+		check.Visible = (selectedProfile == name)
+		check.ZIndex = 15
+
+		local hoverColor = rowBtn.BackgroundColor3:Lerp(Color3.new(1, 1, 1), 0.08)
+		rowBtn.MouseEnter:Connect(function()
+			if selectedProfile ~= name then
+				rowBtn.BackgroundColor3 = hoverColor
+				rowBtn.BackgroundTransparency = 0.2
+			end
+		end)
+		rowBtn.MouseLeave:Connect(function()
+			if selectedProfile ~= name then
+				rowBtn.BackgroundTransparency = 1
+			end
+		end)
+		rowBtn.Activated:Connect(function()
+			profileDropOpen = false
+			selectProfile(name)
+		end)
+		table.insert(profileDropRows, { Button = rowBtn, Label = label, Check = check, Name = name })
+	end
+end
+
+local function setProfileDropOpen(open)
+	profileDropOpen = open == true
+	if profileDropList then
+		profileDropList.Visible = profileDropOpen
+	end
+	if profileDropWrapper then
+		if profileDropOpen then
+			local count = 0
+			for _ in pairs(profiles) do
+				count += 1
+			end
+			local listH = count > 0 and math.min(count * 30 + math.max(0, count - 1) * 2 + 8, 210) or 38
+			if profileDropList then
+				profileDropList.Size = UDim2.new(1, 0, 0, listH)
+			end
+			profileDropWrapper.Size = UDim2.new(1, 0, 0, 42 + 5 + listH)
+		else
+			profileDropWrapper.Size = UDim2.new(1, 0, 0, 42)
+		end
+	end
+	updateProfileDropLabel()
+end
+
+refreshProfileDropdown = function()
+	rebuildProfileDropList()
+	restyleProfileDropdown()
+	setProfileDropOpen(profileDropOpen)
+end
+
+local function saveProfileByName(name)
+	name = trimText(name)
+	if name == "" then
+		return false, "Enter a profile name first."
+	end
+	if #name > 48 then
+		name = string.sub(name, 1, 48)
+	end
+	local previous = profiles[name]
+	local previousSelected = selectedProfile
+	profiles[name] = captureControlSnapshot()
+	selectedProfile = name
+	local ok, err = saveProfilesStore()
+	if not ok then
+		profiles[name] = previous
+		selectedProfile = previousSelected
+		return false, "Save failed: " .. tostring(err)
+	end
+	state.lastProfileMsg = "Saved profile: " .. name
+	refreshProfileStatus()
+	if refreshProfileDropdown then
+		refreshProfileDropdown()
+	end
+	return true, name
+end
+
+local function loadProfileByName(name)
+	name = trimText(name)
+	if name == "" then
+		return false, "Select a profile first."
+	end
+	if #name > 48 then
+		name = string.sub(name, 1, 48)
+	end
+	local snapshot = profiles[name]
+	if not snapshot then
+		return false, "Profile not found: " .. name
+	end
+	local applied = applyProfileSnapshot(snapshot)
+	local previousSelected = selectedProfile
+	selectedProfile = name
+	local okSave = saveProfilesStore()
+	if not okSave then
+		selectedProfile = previousSelected
+	end
+	state.lastProfileMsg = string.format("Loaded profile: %s (%d settings)", name, applied)
+	refreshProfileStatus()
+	if refreshProfileDropdown then
+		refreshProfileDropdown()
+	end
+	return true, name, applied
+end
+
+local function deleteProfileByName(name)
+	name = trimText(name)
+	if name == "" then
+		return false, "Select a profile first."
+	end
+	if #name > 48 then
+		name = string.sub(name, 1, 48)
+	end
+	local previous = profiles[name]
+	if previous == nil then
+		return false, "Profile not found: " .. name
+	end
+	local previousSelected = selectedProfile
+	profiles[name] = nil
+	if selectedProfile == name then
+		selectedProfile = (profiles["default"] ~= nil and "default") or nil
+		if selectedProfile == nil then
+			for pname in pairs(profiles) do
+				if selectedProfile == nil or pname < selectedProfile then
+					selectedProfile = pname
+				end
+			end
+		end
+	end
+	local ok, err = saveProfilesStore()
+	if not ok then
+		profiles[name] = previous
+		selectedProfile = previousSelected
+		return false, "Delete failed: " .. tostring(err)
+	end
+	state.lastProfileMsg = "Deleted profile: " .. name
+	refreshProfileStatus()
+	if refreshProfileDropdown then
+		refreshProfileDropdown()
+	end
+	return true, name
+end
+
+local function getProfileInputName()
+	if profileNameInput then
+		return trimText(profileNameInput:Get())
+	end
+	return ""
+end
+
+loadProfilesStore()
+
+-- UI: Farm Tab
+local mainTab = Window:AddTab("Farm", { Icon = "⚡" })
+
+-- Section: Auto Click
+local clickSection = mainTab:AddSection("Auto Click")
+
+clickSection:AddToggle({
+	Name = "Auto Click",
+	Flag = "Farm/AutoClick/Enabled",
+	Default = false,
+	Tooltip = "Automatically fire ClickAttack while attacking",
+	Callback = function(v)
+		state.autoClick = v
+	end,
+})
+
+clickSection:AddSlider({
+	Name = "Click Delay",
+	Flag = "Farm/AutoClick/Delay",
+	Min = MIN_CLICK_DELAY,
+	Max = 1.0,
+	Step = 0.01,
+	Decimals = 2,
+	Default = 0.10,
+	Suffix = "s",
+	Tooltip = "Delay between each click (game rate limit: 0.10s)",
+	Callback = function(v)
+		state.clickDelay = math.max(MIN_CLICK_DELAY, v)
+	end,
+})
+
+-- Section: Auto Attack
+local attackSection = mainTab:AddSection("Auto Attack")
+
+attackSection:AddToggle({
+	Name = "Auto Attack",
+	Flag = "Farm/AutoAttack/Enabled",
+	Default = false,
+	Tooltip = "Automatically attack the nearest alive enemy",
+	Callback = function(v)
+		state.autoAttack = v
+		if not v then
+			currentTarget = nil
+			pcall(function()
+				BossAttack:FireServer("stop")
+			end)
+		end
+	end,
+})
+
+-- UI: Summon & Fuse Tab
+local gachaTab = Window:AddTab("Summon & Fuse", { Icon = "🎲" })
+
+-- Section: Auto Summon
+local summonSection = gachaTab:AddSection("Auto Summon")
+
+summonToggleControl = summonSection:AddToggle({
+	Name = "Auto Summon",
+	Flag = "Farm/AutoSummon/Enabled",
+	Default = false,
+	Tooltip = "Automatically summon from the selected banner",
+	Callback = function(v)
+		state.autoSummon = v
+		if v then
+			state.bagFullNotified = false
+		end
+	end,
+})
+
+summonSection:AddToggle({
+	Name = "Stop When Bag Full",
+	Flag = "Farm/AutoSummon/StopFull",
+	Default = true,
+	Tooltip = "Turn off Auto Summon and show a toast when inventory reaches its cap",
+	Callback = function(v)
+		state.autoStopFull = v
+	end,
+})
+
+summonSection:AddDropdown({
+	Name = "Banner",
+	Flag = "Farm/AutoSummon/Banner",
+	Items = BANNER_ITEMS,
+	Default = "Dragon Ball (80)",
+	Tooltip = "Select Gacha Banner",
+	Callback = function(v)
+		state.summonBanner = BANNER_MAP[v] or "dragon"
+	end,
+})
+
+summonSection:AddSegmented({
+	Name = "Summon Amount",
+	Flag = "Farm/AutoSummon/Amount",
+	Items = { "Auto", "1x", "3x" },
+	Default = "Auto",
+	Callback = function(v)
+		state.summonAmount = v
+	end,
+})
+
+summonSection:AddSlider({
+	Name = "Summon Delay",
+	Flag = "Farm/AutoSummon/Delay",
+	Min = 0.2,
+	Max = 5.0,
+	Step = 0.1,
+	Decimals = 1,
+	Default = 0.5,
+	Suffix = "s",
+	Tooltip = "Delay between each summon",
+	Callback = function(v)
+		state.summonDelay = v
+	end,
+})
+
+-- Section: Auto Fuse
+local fuseSection = gachaTab:AddSection("Auto Fuse")
+
+fuseSection:AddToggle({
+	Name = "Auto Fuse",
+	Flag = "Farm/AutoFuse/Enabled",
+	Default = false,
+	Tooltip = "Automatically fuse unlocked, unequipped pets into the target pet",
+	Callback = function(v)
+		state.autoFuse = v
+		lastFuseAttempt = 0
+		refreshFuseStatus()
+		refreshSellStatus()
+	end,
+})
+
+fuseSection:AddToggle({
+	Name = "Keep Shiny",
+	Flag = "Farm/AutoFuse/KeepShiny",
+	Default = true,
+	Tooltip = "Exclude Shiny pets from being used as fuse material",
+	Callback = function(v)
+		state.keepShiny = v
+		refreshFuseStatus()
+		refreshSellStatus()
+	end,
+})
+
+fuseSection:AddDropdown({
+	Name = "Target Pet",
+	Flag = "Farm/AutoFuse/TargetSpecies",
+	Items = SPECIES_ITEMS,
+	Default = AUTO_TARGET_LABEL,
+	Searchable = true,
+	Placeholder = "Select a target fighter...",
+	Tooltip = "Fighter that receives EXP from fusing (resolved live from your bag: highest level first)",
+	Callback = function(v)
+		state.fuseTargetSpecies = SPECIES_LABEL_TO_ID[v] or "auto"
+		refreshFuseStatus()
+		refreshSellStatus()
+	end,
+})
+
+fuseSection:AddDropdown({
+	Name = "Fuse Rarities",
+	Flag = "Farm/AutoFuse/Rarities",
+	Items = RARITY_ITEMS,
+	Default = { "Common", "Rare" },
+	Multi = true,
+	Placeholder = "Select rarities to fuse...",
+	Tooltip = "Rarities to sacrifice as fuse material",
+	Callback = function(selectedList)
+		local ranks = {}
+		if type(selectedList) == "table" then
+			for _, label in ipairs(selectedList) do
+				local rank = RARITY_LABEL_TO_RANK[label]
+				if rank then
+					ranks[rank] = true
+				end
+			end
+		end
+		state.fuseRanks = ranks
+		refreshFuseStatus()
+		refreshSellStatus()
+	end,
+})
+
+fuseSection:AddSlider({
+	Name = "Fuse Interval",
+	Flag = "Farm/AutoFuse/Delay",
+	Min = 0.5,
+	Max = 10.0,
+	Step = 0.5,
+	Decimals = 1,
+	Default = 1.5,
+	Suffix = "s",
+	Tooltip = "Interval between fuse attempts",
+	Callback = function(v)
+		state.fuseDelay = v
+	end,
+})
+
+fuseStatusLabel = fuseSection:AddParagraph({ Text = buildStatusText() })
+refreshFuseStatus()
+
+-- UI: Bag Tab
+local bagTab = Window:AddTab("Bag", { Icon = "🎒" })
+
+-- Section: Auto Equip Best
+local equipSection = bagTab:AddSection("Auto Equip Best")
+
+equipSection:AddToggle({
+	Name = "Auto Equip Best",
+	Flag = "Bag/AutoEquip/Enabled",
+	Default = false,
+	Tooltip = "Keep your strongest pets equipped (rank → level → shiny → XP)",
+	Callback = function(v)
+		state.autoEquip = v
+		state.lastEquipMsg = ""
+		refreshEquipStatus()
+	end,
+})
+
+equipSection:AddSlider({
+	Name = "Equip Interval",
+	Flag = "Bag/AutoEquip/Delay",
+	Min = 0.5,
+	Max = 5.0,
+	Step = 0.5,
+	Decimals = 1,
+	Default = 1.5,
+	Suffix = "s",
+	Tooltip = "Delay between equip checks",
+	Callback = function(v)
+		state.equipDelay = v
+	end,
+})
+
+equipStatusLabel = equipSection:AddParagraph({ Text = buildEquipStatusText() })
+refreshEquipStatus()
+
+-- Section: Auto Sell
+local sellSection = bagTab:AddSection("Auto Sell")
+
+sellSection:AddToggle({
+	Name = "Auto Sell",
+	Flag = "Bag/AutoSell/Enabled",
+	Default = false,
+	Tooltip = "Sell unlocked, unequipped pets of the selected rarities",
+	Callback = function(v)
+		state.autoSell = v
+		state.lastSellMsg = ""
+		refreshSellStatus()
+	end,
+})
+
+sellSection:AddToggle({
+	Name = "Protect Shiny",
+	Flag = "Bag/AutoSell/KeepShiny",
+	Default = true,
+	Tooltip = "Never sell Shiny pets",
+	Callback = function(v)
+		state.sellKeepShiny = v
+		refreshSellStatus()
+	end,
+})
+
+sellSection:AddDropdown({
+	Name = "Sell Rarities",
+	Flag = "Bag/AutoSell/Rarities",
+	Items = RARITY_ITEMS,
+	Default = { "Common", "Rare" },
+	Multi = true,
+	Placeholder = "Select rarities to sell...",
+	Tooltip = "Rarities eligible for selling (locked, equipped, shiny and reserved pets are skipped)",
+	Callback = function(selectedList)
+		local ranks = {}
+		if type(selectedList) == "table" then
+			for _, label in ipairs(selectedList) do
+				local rank = RARITY_LABEL_TO_RANK[label]
+				if rank then
+					ranks[rank] = true
+				end
+			end
+		end
+		state.sellRanks = ranks
+		refreshSellStatus()
+	end,
+})
+
+sellSection:AddSlider({
+	Name = "Sell Interval",
+	Flag = "Bag/AutoSell/Delay",
+	Min = 0.5,
+	Max = 10.0,
+	Step = 0.5,
+	Decimals = 1,
+	Default = 2.0,
+	Suffix = "s",
+	Tooltip = "Delay between sell attempts",
+	Callback = function(v)
+		state.sellDelay = v
+	end,
+})
+
+sellStatusLabel = sellSection:AddParagraph({ Text = buildSellStatusText() })
+refreshSellStatus()
+
+-- Section: Auto Lock
+local lockSection = bagTab:AddSection("Auto Lock")
+
+lockSection:AddToggle({
+	Name = "Auto Lock",
+	Flag = "Bag/AutoLock/Enabled",
+	Default = false,
+	Tooltip = "Lock valuable pets so they can never be sold or fused by mistake",
+	Callback = function(v)
+		state.autoLock = v
+		state.lastLockMsg = ""
+		refreshLockStatus()
+		refreshSellStatus()
+	end,
+})
+
+lockSection:AddToggle({
+	Name = "Lock Shiny",
+	Flag = "Bag/AutoLock/Shiny",
+	Default = true,
+	Tooltip = "Always lock Shiny pets",
+	Callback = function(v)
+		state.lockShiny = v
+		refreshLockStatus()
+	end,
+})
+
+lockSection:AddDropdown({
+	Name = "Lock Rarities",
+	Flag = "Bag/AutoLock/Rarities",
+	Items = RARITY_ITEMS,
+	Default = { "Legendary", "Mythic", "Instinct", "Special", "Christmas" },
+	Multi = true,
+	Placeholder = "Select rarities to lock...",
+	Tooltip = "Rarities that are automatically locked",
+	Callback = function(selectedList)
+		local ranks = {}
+		if type(selectedList) == "table" then
+			for _, label in ipairs(selectedList) do
+				local rank = RARITY_LABEL_TO_RANK[label]
+				if rank then
+					ranks[rank] = true
+				end
+			end
+		end
+		state.lockRanks = ranks
+		refreshLockStatus()
+		refreshSellStatus()
+	end,
+})
+
+lockSection:AddSlider({
+	Name = "Lock Interval",
+	Flag = "Bag/AutoLock/Delay",
+	Min = 0.5,
+	Max = 5.0,
+	Step = 0.5,
+	Decimals = 1,
+	Default = 1.0,
+	Suffix = "s",
+	Tooltip = "Delay between lock actions",
+	Callback = function(v)
+		state.lockDelay = v
+	end,
+})
+
+lockStatusLabel = lockSection:AddParagraph({ Text = buildLockStatusText() })
+refreshLockStatus()
+
+-- UI: Settings Tab
+local settingsTab = Window:AddTab("Settings", { Icon = "⚙️" })
+local uiSection = settingsTab:AddSection("Interface")
+
+uiSection:AddToggle({
+	Name = "Stats HUD",
+	Flag = "Settings/StatsHud",
+	Default = true,
+	Tooltip = "Show the compact stats overlay (Yen, DPS, kills, pets, pity, session)",
+	Callback = function(v)
+		state.statsHud = v
+		if statsGui then
+			statsGui.Enabled = v
+		end
+	end,
+})
+
+uiSection:AddButton({
+	Name = "Reset Session Stats",
+	Description = "Reset session timer, earnings and counters (summons/fuses)",
+	Callback = function()
+		session.startedAt = os.clock()
+		session.baseYenEarned = isDataReady() and tonumber(LocalPlayer:GetAttribute("Stat_YenEarned")) or nil
+		session.baseKills = isDataReady() and tonumber(LocalPlayer:GetAttribute("Stat_Kills")) or nil
+		session.summons = 0
+		session.fuses = 0
+	end,
+})
+
+uiSection:AddDropdown({
+	Name = "Theme",
+	Flag = "Settings/Theme",
+	Items = NovaUI.ThemeOrder or { "midnight", "daylight", "contrast-yellow", "contrast-cyan", "contrast-red", "contrast-green", "contrast-white" },
+	Default = "midnight",
+	Callback = function(v)
+		Window:SetTheme(v)
+		restyleProfileDropdown()
+	end,
+})
+
+uiSection:AddButton({
+	Name = "Destroy UI",
+	Description = "Close window and stop all background loops",
+	Callback = function()
+		if type(env._AnimeClickerCleanup) == "function" then
+			env._AnimeClickerCleanup()
+		end
+	end,
+})
+
+-- Section: Profiles
+local profileSection = settingsTab:AddSection("Profiles")
+
+-- Dynamic dropdown inserted into the tab page right below the Profiles heading
+settingsTab.Count += 1
+profileDropWrapper = Instance.new("Frame")
+profileDropWrapper.Name = "ProfileDropdown"
+profileDropWrapper.Parent = settingsTab.Page
+profileDropWrapper.LayoutOrder = settingsTab.Count
+profileDropWrapper.Size = UDim2.new(1, 0, 0, 42)
+profileDropWrapper.BackgroundTransparency = 1
+profileDropWrapper.ZIndex = 10
+
+profileDropCard = Instance.new("TextButton")
+profileDropCard.Name = "Card"
+profileDropCard.Parent = profileDropWrapper
+profileDropCard.Size = UDim2.new(1, 0, 0, 42)
+profileDropCard.BackgroundColor3 = Color3.fromRGB(26, 28, 44)
+profileDropCard.BackgroundTransparency = 0
+profileDropCard.BorderSizePixel = 0
+profileDropCard.AutoButtonColor = false
+profileDropCard.Text = ""
+profileDropCard.ZIndex = 11
+
+local dropCorner = Instance.new("UICorner")
+dropCorner.CornerRadius = UDim.new(0, 10)
+dropCorner.Parent = profileDropCard
+
+local dropStroke = Instance.new("UIStroke")
+dropStroke.Color = Color3.fromRGB(60, 62, 88)
+dropStroke.Transparency = 0.4
+dropStroke.Thickness = 1
+dropStroke.Parent = profileDropCard
+
+profileDropNameLabel = Instance.new("TextLabel")
+profileDropNameLabel.Parent = profileDropCard
+profileDropNameLabel.Position = UDim2.fromOffset(14, 0)
+profileDropNameLabel.Size = UDim2.new(0.5, -14, 1, 0)
+profileDropNameLabel.BackgroundTransparency = 1
+profileDropNameLabel.Text = "Profile"
+profileDropNameLabel.Font = Enum.Font.GothamMedium
+profileDropNameLabel.TextSize = 13
+profileDropNameLabel.TextColor3 = Color3.fromRGB(240, 240, 248)
+profileDropNameLabel.TextXAlignment = Enum.TextXAlignment.Left
+profileDropNameLabel.ZIndex = 12
+
+profileDropValueLabel = Instance.new("TextLabel")
+profileDropValueLabel.Parent = profileDropCard
+profileDropValueLabel.AnchorPoint = Vector2.new(1, 0.5)
+profileDropValueLabel.Position = UDim2.new(1, -34, 0.5, 0)
+profileDropValueLabel.Size = UDim2.new(0.5, -44, 1, 0)
+profileDropValueLabel.BackgroundTransparency = 1
+profileDropValueLabel.Text = "No profiles"
+profileDropValueLabel.Font = Enum.Font.GothamMedium
+profileDropValueLabel.TextSize = 12
+profileDropValueLabel.TextColor3 = profileDropMutedColor
+profileDropValueLabel.TextXAlignment = Enum.TextXAlignment.Right
+profileDropValueLabel.TextTruncate = Enum.TextTruncate.AtEnd
+profileDropValueLabel.ZIndex = 12
+
+profileDropArrow = Instance.new("TextLabel")
+profileDropArrow.Parent = profileDropCard
+profileDropArrow.AnchorPoint = Vector2.new(1, 0.5)
+profileDropArrow.Position = UDim2.new(1, -12, 0.5, 0)
+profileDropArrow.Size = UDim2.fromOffset(16, 16)
+profileDropArrow.BackgroundTransparency = 1
+profileDropArrow.Text = "▼"
+profileDropArrow.Font = Enum.Font.GothamBold
+profileDropArrow.TextSize = 8
+profileDropArrow.TextColor3 = profileDropMutedColor
+profileDropArrow.TextXAlignment = Enum.TextXAlignment.Center
+profileDropArrow.ZIndex = 12
+
+profileDropList = Instance.new("Frame")
+profileDropList.Name = "List"
+profileDropList.Parent = profileDropWrapper
+profileDropList.Position = UDim2.fromOffset(0, 47)
+profileDropList.Size = UDim2.new(1, 0, 0, 38)
+profileDropList.BackgroundColor3 = Color3.fromRGB(20, 22, 34)
+profileDropList.BorderSizePixel = 0
+profileDropList.Visible = false
+profileDropList.ClipsDescendants = true
+profileDropList.ZIndex = 12
+
+local listCorner = Instance.new("UICorner")
+listCorner.CornerRadius = UDim.new(0, 10)
+listCorner.Parent = profileDropList
+
+local listStroke = Instance.new("UIStroke")
+listStroke.Color = Color3.fromRGB(60, 62, 88)
+listStroke.Transparency = 0.4
+listStroke.Thickness = 1
+listStroke.Parent = profileDropList
+
+profileDropScroll = Instance.new("ScrollingFrame")
+profileDropScroll.Parent = profileDropList
+profileDropScroll.Position = UDim2.fromOffset(4, 4)
+profileDropScroll.Size = UDim2.new(1, -8, 1, -8)
+profileDropScroll.BackgroundTransparency = 1
+profileDropScroll.BorderSizePixel = 0
+profileDropScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+profileDropScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+profileDropScroll.ScrollBarThickness = 2
+profileDropScroll.ScrollBarImageColor3 = Color3.fromRGB(120, 122, 150)
+profileDropScroll.ScrollBarImageTransparency = 0.5
+profileDropScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+profileDropScroll.ElasticBehavior = Enum.ElasticBehavior.Never
+profileDropScroll.ZIndex = 13
+
+local dropLayout = Instance.new("UIListLayout")
+dropLayout.Parent = profileDropScroll
+dropLayout.Padding = UDim.new(0, 2)
+dropLayout.SortOrder = Enum.SortOrder.LayoutOrder
+dropLayout.FillDirection = Enum.FillDirection.Vertical
+
+profileDropEmpty = Instance.new("TextLabel")
+profileDropEmpty.Parent = profileDropScroll
+profileDropEmpty.Size = UDim2.new(1, -4, 0, 30)
+profileDropEmpty.LayoutOrder = 1
+profileDropEmpty.BackgroundTransparency = 1
+profileDropEmpty.Text = "No profiles saved yet"
+profileDropEmpty.Font = Enum.Font.GothamMedium
+profileDropEmpty.TextSize = 12
+profileDropEmpty.TextColor3 = profileDropMutedColor
+profileDropEmpty.Visible = false
+profileDropEmpty.ZIndex = 14
+
+profileDropCard.Activated:Connect(function()
+	setProfileDropOpen(not profileDropOpen)
+end)
+
+profileNameInput = profileSection:AddInput({
+	Name = "New Profile Name",
+	Flag = "Settings/ProfileName",
+	Placeholder = "optional new name",
+	Default = "",
+	Tooltip = "Optional: type a new name to save a new profile. Leave blank to overwrite the profile selected in the dropdown.",
+})
+
+local saveProfileButton = profileSection:AddButton({
+	Name = "Save Profile",
+	Description = "Save current settings (new name above, or overwrite selected profile)",
+	Callback = function()
+		local typed = getProfileInputName()
+		local targetName = typed
+		if targetName == "" then
+			if selectedProfile ~= nil and profiles[selectedProfile] ~= nil then
+				targetName = selectedProfile
+			else
+				state.lastProfileMsg = "Select a profile in the dropdown or type a new name first."
+				refreshProfileStatus()
+				Window:Notify({
+					Type = "warning",
+					Title = "Profiles",
+					Text = state.lastProfileMsg,
+					Duration = 4,
+				})
+				return
+			end
+		end
+		local ok, result = saveProfileByName(targetName)
+		if ok then
+			if profileNameInput then
+				pcall(function()
+					profileNameInput:Set("")
+				end)
+			end
+			Window:Notify({
+				Type = "success",
+				Title = "Profile Saved",
+				Text = string.format("Saved settings as \"%s\".", tostring(result)),
+				Duration = 4,
+			})
+		else
+			Window:Notify({
+				Type = "warning",
+				Title = "Profiles",
+				Text = tostring(result),
+				Duration = 4,
+			})
+		end
+	end,
+})
+
+local loadProfileButton = profileSection:AddButton({
+	Name = "Load Profile",
+	Description = "Load the profile selected in the dropdown",
+	Callback = function()
+		local name = selectedProfile
+		if name == nil or profiles[name] == nil then
+			state.lastProfileMsg = "Select a saved profile from the dropdown first."
+			refreshProfileStatus()
+			Window:Notify({
+				Type = "warning",
+				Title = "Profiles",
+				Text = state.lastProfileMsg,
+				Duration = 4,
+			})
+			return
+		end
+		local ok, result, applied = loadProfileByName(name)
+		if ok then
+			Window:Notify({
+				Type = "success",
+				Title = "Profile Loaded",
+				Text = string.format("Loaded \"%s\" (%d settings).", tostring(result), tonumber(applied) or 0),
+				Duration = 4,
+			})
+		else
+			Window:Notify({
+				Type = "warning",
+				Title = "Profiles",
+				Text = tostring(result),
+				Duration = 4,
+			})
+		end
+	end,
+})
+
+profileSection:AddButton({
+	Name = "Delete Profile",
+	Description = "Delete the profile selected in the dropdown",
+	Callback = function()
+		local name = selectedProfile
+		if name == nil or profiles[name] == nil then
+			state.lastProfileMsg = "Select a saved profile from the dropdown first."
+			refreshProfileStatus()
+			Window:Notify({
+				Type = "warning",
+				Title = "Profiles",
+				Text = state.lastProfileMsg,
+				Duration = 4,
+			})
+			return
+		end
+		local ok, result = deleteProfileByName(name)
+		if ok then
+			Window:Notify({
+				Type = "success",
+				Title = "Profile Deleted",
+				Text = string.format("Deleted \"%s\".", tostring(result)),
+				Duration = 4,
+			})
+		else
+			Window:Notify({
+				Type = "warning",
+				Title = "Profiles",
+				Text = tostring(result),
+				Duration = 4,
+			})
+		end
+	end,
+})
+
+profileStatusLabel = profileSection:AddParagraph({ Text = "" })
+profileTemplate = loadProfileButton and loadProfileButton.Instance or nil
+state.lastProfileMsg = ""
+refreshProfileStatus()
+refreshProfileDropdown()
+
+-- Background Loops
+-- 1. Auto Click (only while attacking, never faster than the game's 0.10s click gate)
+task.spawn(function()
+	while running do
+		if state.autoClick and isAttacking() and isDataReady() then
+			pcall(function()
+				ClickAttack:FireServer()
+			end)
+			task.wait(math.max(MIN_CLICK_DELAY, state.clickDelay))
+		else
+			task.wait(0.05)
+		end
+	end
+end)
+
+-- 2. Auto Attack
+task.spawn(function()
+	local nextStartAt = 0
+	while running do
+		if state.autoAttack then
+			local attacking = isAttacking()
+			if not attacking or not isTargetAlive(currentTarget) then
+				currentTarget = findNearestTarget()
+				if currentTarget and os.clock() >= nextStartAt then
+					nextStartAt = os.clock() + ATTACK_RETRY_COOLDOWN
+					pcall(function()
+						BossAttack:FireServer("start", currentTarget)
+					end)
+				end
+			end
+			task.wait(0.15)
+		else
+			currentTarget = nil
+			task.wait(0.2)
+		end
+	end
+end)
+
+-- 3. Auto Summon (stops + toasts when bag is full)
+task.spawn(function()
+	while running do
+		if state.autoSummon and isDataReady() then
+			local owned = tonumber(LocalPlayer:GetAttribute("FightersOwned")) or 0
+			local invMax = tonumber(LocalPlayer:GetAttribute("InvMax")) or GachaData.INVENTORY_MAX or 125
+			if owned >= invMax then
+				if not state.bagFullNotified then
+					state.bagFullNotified = true
+					if state.autoStopFull then
+						state.autoSummon = false
+						if summonToggleControl then
+							pcall(function()
+								summonToggleControl:Set(false)
+							end)
+						end
+						Window:Notify({
+							Type = "warning",
+							Title = "Bag Full",
+							Text = string.format("Inventory is full (%d/%d) — Auto Summon stopped.", owned, invMax),
+							Duration = 6,
+						})
+					else
+						Window:Notify({
+							Type = "warning",
+							Title = "Bag Full",
+							Text = string.format("Inventory is full (%d/%d) — waiting for free space.", owned, invMax),
+							Duration = 5,
+						})
+					end
+				end
+				task.wait(0.5)
+			else
+				state.bagFullNotified = false
+				local count = 1
+				if state.summonAmount == "3x" then
+					count = 3
+				elseif state.summonAmount == "Auto" then
+					count = (LocalPlayer:GetAttribute("GP_multi") == true) and 3 or 1
+				end
+				local ok = pcall(function()
+					SummonRF:InvokeServer(count, state.summonBanner)
+				end)
+				if ok then
+					session.summons += 1
+				end
+				task.wait(math.max(0.2, state.summonDelay))
+			end
+		else
+			task.wait(0.2)
+		end
+	end
+end)
+
+-- 4. Auto Fuse
+task.spawn(function()
+	local lastStatusAt = 0
+	while running do
+		if state.autoFuse then
+			local now = os.clock()
+			if now - lastStatusAt >= 0.5 then
+				lastStatusAt = now
+				refreshFuseStatus()
+			end
+
+			if isDataReady() and now - lastFuseAttempt >= math.max(FUSE_RETRY_COOLDOWN, state.fuseDelay) then
+				local pets = readPets()
+				local target, sacrifices = computeFuse(pets)
+				if target and #sacrifices > 0 then
+					lastFuseAttempt = now
+					local ok, res = pcall(function()
+						return PetAction:InvokeServer("fuse", target.u, sacrifices)
+					end)
+					if ok and type(res) == "table" and res.ok then
+						session.fuses += 1
+						if res.oldLevel and res.level and res.oldLevel < res.level then
+							state.lastFuseMsg = string.format("Last fuse: Lv.%d → Lv.%d", res.oldLevel, res.level)
+						else
+							state.lastFuseMsg = string.format("Last fuse: +%s XP", tostring(res.gain or "?"))
+						end
+					elseif ok and type(res) == "table" and not res.ok then
+						state.lastFuseMsg = "Last fuse rejected: " .. tostring(res.reason or "unknown")
+					elseif not ok then
+						state.lastFuseMsg = "Last fuse error: " .. tostring(res)
+					end
+					refreshFuseStatus()
+					task.wait(math.max(0.5, state.fuseDelay))
+				else
+					task.wait(0.4)
+				end
+			else
+				task.wait(0.25)
+			end
+		else
+			task.wait(0.3)
+		end
+	end
+end)
+
+-- 5. Auto Equip Best (unequip one pet, then equip the better one)
+task.spawn(function()
+	local lastStatusAt = 0
+	while running do
+		if state.autoEquip and isDataReady() then
+			local now = os.clock()
+			if now - lastStatusAt >= 0.5 then
+				lastStatusAt = now
+				refreshEquipStatus()
+			end
+			local pets = readPets()
+			local _, toUnequip, toEquip = computeEquipPlan(pets)
+			if #toUnequip > 0 then
+				local pet = toUnequip[1]
+				local ok, res = pcall(function()
+					return PetAction:InvokeServer("unequip", pet.u)
+				end)
+				if ok and type(res) == "table" and res.ok == false then
+					state.lastEquipMsg = "Unequip rejected: " .. tostring(res.reason or "unknown")
+				elseif not ok then
+					state.lastEquipMsg = "Unequip error: " .. tostring(res)
+				else
+					state.lastEquipMsg = "Unequipped " .. petLabel(pet)
+				end
+				refreshEquipStatus()
+				task.wait(math.max(0.35, math.min(0.8, state.equipDelay)))
+			elseif #toEquip > 0 then
+				local pet = toEquip[1]
+				local ok, res = pcall(function()
+					return PetAction:InvokeServer("equip", pet.u)
+				end)
+				if ok and type(res) == "table" and res.ok == false then
+					state.lastEquipMsg = "Equip rejected: " .. tostring(res.reason or "unknown")
+				elseif not ok then
+					state.lastEquipMsg = "Equip error: " .. tostring(res)
+				else
+					state.lastEquipMsg = "Equipped " .. petLabel(pet)
+				end
+				refreshEquipStatus()
+				task.wait(math.max(0.35, math.min(0.8, state.equipDelay)))
+			else
+				task.wait(0.4)
+			end
+		else
+			task.wait(0.3)
+		end
+	end
+end)
+
+-- 6. Auto Sell (sellMany with explicit UUID list; reserved pets are skipped in computeSellPlan)
+task.spawn(function()
+	local lastStatusAt = 0
+	while running do
+		if state.autoSell and isDataReady() then
+			local now = os.clock()
+			if now - lastStatusAt >= 0.5 then
+				lastStatusAt = now
+				refreshSellStatus()
+			end
+			local pets = readPets()
+			local list, total = computeSellPlan(pets)
+			if #list > 0 then
+				local uuids = {}
+				for _, pet in ipairs(list) do
+					table.insert(uuids, pet.u)
+				end
+				local ok, res = pcall(function()
+					return PetAction:InvokeServer("sellMany", uuids)
+				end)
+				if not ok then
+					state.lastSellMsg = "Sell error: " .. tostring(res)
+				elseif type(res) == "table" and res.ok == false then
+					state.lastSellMsg = "Sell rejected: " .. tostring(res.reason or "unknown")
+				else
+					state.lastSellMsg = string.format("Sold %d pet(s) ≈ ¥%s", #uuids, formatNum(total))
+				end
+				refreshSellStatus()
+				task.wait(math.max(0.6, state.sellDelay))
+			else
+				task.wait(0.5)
+			end
+		else
+			task.wait(0.3)
+		end
+	end
+end)
+
+-- 7. Auto Lock (protect selected rarities + optionally shiny pets)
+task.spawn(function()
+	local lastStatusAt = 0
+	while running do
+		if state.autoLock and isDataReady() then
+			local now = os.clock()
+			if now - lastStatusAt >= 0.5 then
+				lastStatusAt = now
+				refreshLockStatus()
+			end
+			local pets = readPets()
+			local list = computeLockPlan(pets)
+			if #list > 0 then
+				local pet = list[1]
+				local ok, res = pcall(function()
+					return PetAction:InvokeServer("lock", pet.u, true)
+				end)
+				if ok and type(res) == "table" and res.ok == false then
+					state.lastLockMsg = "Lock rejected: " .. tostring(res.reason or "unknown")
+				elseif not ok then
+					state.lastLockMsg = "Lock error: " .. tostring(res)
+				else
+					state.lastLockMsg = "Locked " .. petLabel(pet)
+				end
+				refreshLockStatus()
+				refreshSellStatus()
+				task.wait(math.max(0.35, math.min(1.0, state.lockDelay)))
+			else
+				task.wait(0.5)
+			end
+		else
+			task.wait(0.3)
+		end
+	end
+end)
+
+-- 8. Stats HUD + Session tracking
+local statsFrames = 0
+do
+	local parent = (gethui and gethui()) or LocalPlayer:WaitForChild("PlayerGui")
+	statsGui = Instance.new("ScreenGui")
+	statsGui.Name = "AnimeHubStatsHud"
+	statsGui.ResetOnSpawn = false
+	statsGui.IgnoreGuiInset = true
+	statsGui.DisplayOrder = 60
+	statsGui.Enabled = state.statsHud
+	statsGui.Parent = parent
+
+	statsFrame = Instance.new("Frame")
+	statsFrame.Name = "Panel"
+	statsFrame.Position = UDim2.fromOffset(14, 12)
+	statsFrame.Size = UDim2.fromOffset(320, 160)
+	statsFrame.BackgroundColor3 = Color3.fromRGB(14, 15, 24)
+	statsFrame.BackgroundTransparency = 0.12
+	statsFrame.BorderSizePixel = 0
+	statsFrame.Active = false
+	statsFrame.Parent = statsGui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 10)
+	corner.Parent = statsFrame
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(124, 92, 255)
+	stroke.Transparency = 0.35
+	stroke.Thickness = 1.2
+	stroke.Parent = statsFrame
+
+	local accentBar = Instance.new("Frame")
+	accentBar.Size = UDim2.new(0, 3, 1, -20)
+	accentBar.Position = UDim2.fromOffset(0, 10)
+	accentBar.BackgroundColor3 = Color3.fromRGB(124, 92, 255)
+	accentBar.BorderSizePixel = 0
+	accentBar.Parent = statsFrame
+	local accentCorner = Instance.new("UICorner")
+	accentCorner.CornerRadius = UDim.new(1, 0)
+	accentCorner.Parent = accentBar
+
+	local title = Instance.new("TextLabel")
+	title.Position = UDim2.fromOffset(14, 8)
+	title.Size = UDim2.new(1, -28, 0, 16)
+	title.BackgroundTransparency = 1
+	title.Text = "ANIME HUB · STATS"
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 11
+	title.TextColor3 = Color3.fromRGB(160, 138, 255)
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Parent = statsFrame
+
+	statsLabel = Instance.new("TextLabel")
+	statsLabel.Position = UDim2.fromOffset(14, 28)
+	statsLabel.Size = UDim2.new(1, -26, 1, -36)
+	statsLabel.BackgroundTransparency = 1
+	statsLabel.Text = ""
+	statsLabel.Font = Enum.Font.GothamMedium
+	statsLabel.TextSize = 13
+	statsLabel.TextColor3 = Color3.fromRGB(240, 240, 248)
+	statsLabel.TextXAlignment = Enum.TextXAlignment.Left
+	statsLabel.TextYAlignment = Enum.TextYAlignment.Top
+	statsLabel.Parent = statsFrame
+
+	fpsConn = RunService.RenderStepped:Connect(function()
+		statsFrames += 1
+	end)
+end
+
+local function updateStatsHud(fps)
+	if not statsFrame or not statsLabel then
+		return
+	end
+	local yen = tonumber(LocalPlayer:GetAttribute("Yen")) or 0
+	local dps = tonumber(LocalPlayer:GetAttribute("DPS")) or 0
+	local kills = tonumber(LocalPlayer:GetAttribute("Stat_Kills")) or 0
+	local owned = tonumber(LocalPlayer:GetAttribute("FightersOwned")) or 0
+	local invMax = tonumber(LocalPlayer:GetAttribute("InvMax")) or GachaData.INVENTORY_MAX or 125
+	local pityD = tonumber(LocalPlayer:GetAttribute("Pity")) or 0
+	local pityN = tonumber(LocalPlayer:GetAttribute("PityNaruto")) or 0
+	local pityJ = tonumber(LocalPlayer:GetAttribute("PityJojo")) or 0
+	local pityX = tonumber(LocalPlayer:GetAttribute("PityNatal")) or 0
+	local earned = tonumber(LocalPlayer:GetAttribute("Stat_YenEarned")) or 0
+	if session.baseYenEarned == nil and isDataReady() then
+		session.baseYenEarned = earned
+		session.baseKills = kills
+	end
+	local gainedYen = math.max(0, earned - (session.baseYenEarned or earned))
+	local gainedKills = math.max(0, kills - (session.baseKills or kills))
+	local lines = {
+		string.format("Yen  ¥%s", formatNum(yen)),
+		string.format("DPS  %s    Kills  %s", formatNum(dps), formatNum(kills)),
+		string.format("Pets  %d/%d    FPS  %s", owned, invMax, tostring(math.floor(fps + 0.5))),
+		string.format("Pity  D:%s  N:%s  J:%s  X:%s", formatNum(pityD), formatNum(pityN), formatNum(pityJ), formatNum(pityX)),
+		string.format("Session  %s", formatDuration(os.clock() - session.startedAt)),
+		string.format("  +¥%s  +%s kills  %d summons  %d fuses", formatNum(gainedYen), formatNum(gainedKills), session.summons, session.fuses),
+	}
+	statsLabel.Text = table.concat(lines, "\n")
+	statsFrame.Size = UDim2.fromOffset(320, 40 + #lines * 19)
+end
+
+task.spawn(function()
+	local lastAt = os.clock()
+	while running do
+		task.wait(0.25)
+		local now = os.clock()
+		local dt = now - lastAt
+		if dt >= 0.5 then
+			local fps = statsFrames / dt
+			statsFrames = 0
+			lastAt = now
+			if state.statsHud then
+				updateStatsHud(fps)
+			end
+		end
+	end
+end)
+
+env._AnimeClickerCleanup = function()
+	running = false
+	state.autoClick = false
+	state.autoAttack = false
+	state.autoSummon = false
+	state.autoFuse = false
+	state.autoEquip = false
+	state.autoSell = false
+	state.autoLock = false
+	pcall(function()
+		BossAttack:FireServer("stop")
+	end)
+	if fpsConn then
+		pcall(function()
+			fpsConn:Disconnect()
+		end)
+		fpsConn = nil
+	end
+	if statsGui then
+		pcall(function()
+			statsGui:Destroy()
+		end)
+		statsGui = nil
+	end
+	pcall(function()
+		Window:Destroy()
+	end)
+	env._AnimeClickerCleanup = nil
+	env._AnimeHub = nil
+end
+
+-- Small handle for debugging / live toggling from other scripts
+env._AnimeHub = {
+	state = state,
+	session = session,
+	window = Window,
+	statsGui = statsGui,
+	profiles = profiles,
+	saveProfile = saveProfileByName,
+	loadProfile = loadProfileByName,
+	deleteProfile = deleteProfileByName,
+	selectProfile = selectProfile,
+	setProfileDropOpen = setProfileDropOpen,
+	refreshProfileDropdown = refreshProfileDropdown,
+	getSelectedProfile = function()
+		return selectedProfile
+	end,
+	profilesPath = PROFILES_PATH,
+	refreshStatus = refreshFuseStatus,
+	refreshEquipStatus = refreshEquipStatus,
+	refreshSellStatus = refreshSellStatus,
+	refreshLockStatus = refreshLockStatus,
+}
+
+Window:Notify({
+	Type = "success",
+	Title = "Anime Hub",
+	Text = "Loaded successfully! Press RightShift to toggle.",
+	Duration = 4,
+})
