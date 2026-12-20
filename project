@@ -169,6 +169,13 @@ local DefaultConfig = {
     autoFarmPvp = false,
     pvpSilentAim = false,
     pvpSilentRange = 600,
+    aimbotEnabled = false,
+    aimbotFov = 160,
+    aimbotRange = 250,
+    aimbotSmoothness = 3,
+    aimbotPart = "Head",
+    aimbotTargets = "Players",
+    aimbotShowFov = true,
     pvpTargetPlayer = "Auto Nearest",
     pvpSearchPlayer = "",
     pvpIgnoreTeam = true,
@@ -3218,6 +3225,55 @@ State.ui.pvpSilentRange = _PR_UI.PvpLeft:NewSlider({
     Default = Config.pvpSilentRange,
     Callback = function(v) Config.pvpSilentRange = v end,
 })
+State.ui.aimbotEnabled = _PR_UI.PvpLeft:NewToggle({
+    Title = "Aimbot (Camera Lock)",
+    Default = Config.aimbotEnabled,
+    Callback = function(v)
+        Config.aimbotEnabled = v
+        notify("Aimbot", v and "Aimbot ON — aims at the closest target inside the FOV circle" or "Aimbot OFF", 2.5)
+    end,
+})
+State.ui.aimbotFov = _PR_UI.PvpLeft:NewSlider({
+    Title = "Aimbot FOV Radius (px)",
+    Min = 30,
+    Max = 600,
+    Step = 5,
+    Default = Config.aimbotFov,
+    Callback = function(v) Config.aimbotFov = v end,
+})
+State.ui.aimbotRange = _PR_UI.PvpLeft:NewSlider({
+    Title = "Aimbot Range (studs)",
+    Min = 20,
+    Max = 1000,
+    Step = 10,
+    Default = Config.aimbotRange,
+    Callback = function(v) Config.aimbotRange = v end,
+})
+State.ui.aimbotSmoothness = _PR_UI.PvpLeft:NewSlider({
+    Title = "Aimbot Smoothness (1 = snap)",
+    Min = 1,
+    Max = 10,
+    Step = 1,
+    Default = Config.aimbotSmoothness,
+    Callback = function(v) Config.aimbotSmoothness = v end,
+})
+State.ui.aimbotPart = _PR_UI.PvpLeft:NewDropdown({
+    Title = "Aimbot Aim Part",
+    Data = { "Head", "HumanoidRootPart" },
+    Default = Config.aimbotPart,
+    Callback = function(v) Config.aimbotPart = v end,
+})
+State.ui.aimbotTargets = _PR_UI.PvpLeft:NewDropdown({
+    Title = "Aimbot Targets",
+    Data = { "Players", "Players + Mobs" },
+    Default = Config.aimbotTargets,
+    Callback = function(v) Config.aimbotTargets = v end,
+})
+State.ui.aimbotShowFov = _PR_UI.PvpLeft:NewToggle({
+    Title = "Show Aimbot FOV Circle",
+    Default = Config.aimbotShowFov,
+    Callback = function(v) Config.aimbotShowFov = v end,
+})
 State.ui.pvpWeaponStyle = _PR_UI.PvpLeft:NewDropdown({
     Title = "Weapon Style",
     Data = { "Melee", "Sword", "Melee + Sword", "All M1 (Swap)", "Blox Fruit", "Gun" },
@@ -6097,55 +6153,169 @@ table.insert(State.conns, RunService.RenderStepped:Connect(function()
     end
 end))
 
--- 3.5) Auto Enable PvP (After Death) & Teleport Follow Player
+-- 3.5) Auto Enable PvP (After Death), Silent Aim (Skills), Aimbot + FOV & Teleport Follow Player
 do (function()
     local genv = getgenv and getgenv() or _G
+    -- Legacy silent-aim state (older builds): keep it OFF so an old hook from a previous
+    -- execution can never rewrite tool/remote calls again.
     genv.__prSilentActive = false
     genv.__prSilentPos = nil
     genv.__prSilentPart = nil
     genv.__prSkillAim = false
     genv.__prSilentScreen = nil
+    -- New silent-aim state (safe hook v2). The old hook reads different keys, so the two
+    -- can never fight each other; the legacy one stays dormant.
+    genv.__prSA2Active = false
+    genv.__prSA2Pos = nil
+    genv.__prSA2Origin = nil
+    genv.__prSA2Root = nil
+    genv.__prSA2Tool = nil
+    genv.__prSA2LookSkills = nil
     pcall(function() RunService:UnbindFromRenderStep("_PR_PvP_Aimlock") end)
+    pcall(function() RunService:UnbindFromRenderStep("_PR_Aimbot") end)
 
-    -- Silent Aim (Skills): hooks FireServer/InvokeServer aim Vector3/CFrame args toward nearest/selected PvP target
+    -- =====================================================================
+    --  Aimbot FOV circle (pure visual overlay, Active=false so it NEVER
+    --  blocks touch input / mobile buttons)
+    -- =====================================================================
+    local oldFovGui = GuiRoot:FindFirstChild("_PR_AimbotFov")
+    if oldFovGui then pcall(function() oldFovGui:Destroy() end) end
+    local fovGui = Instance.new("ScreenGui")
+    fovGui.Name = "_PR_AimbotFov"
+    fovGui.ResetOnSpawn = false
+    fovGui.IgnoreGuiInset = false
+    fovGui.DisplayOrder = 999
+    fovGui.Enabled = true
+    fovGui.Parent = GuiRoot
+    State.aimFovGui = fovGui
+
+    local fovCircle = Instance.new("Frame")
+    fovCircle.Name = "Circle"
+    fovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+    fovCircle.BackgroundTransparency = 1
+    fovCircle.BorderSizePixel = 0
+    fovCircle.Active = false
+    fovCircle.ZIndex = 1
+    fovCircle.Parent = fovGui
+    local fovCorner = Instance.new("UICorner")
+    fovCorner.CornerRadius = UDim.new(1, 0)
+    fovCorner.Parent = fovCircle
+    local fovStroke = Instance.new("UIStroke")
+    fovStroke.Color = Color3.fromRGB(255, 255, 255)
+    fovStroke.Transparency = 0.35
+    fovStroke.Thickness = 1.5
+    fovStroke.Parent = fovCircle
+    local fovDot = Instance.new("Frame")
+    fovDot.Name = "Dot"
+    fovDot.AnchorPoint = Vector2.new(0.5, 0.5)
+    fovDot.Position = UDim2.fromScale(0.5, 0.5)
+    fovDot.Size = UDim2.fromOffset(4, 4)
+    fovDot.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    fovDot.BackgroundTransparency = 0.2
+    fovDot.BorderSizePixel = 0
+    fovDot.Active = false
+    fovDot.Parent = fovCircle
+    local fovDotCorner = Instance.new("UICorner")
+    fovDotCorner.CornerRadius = UDim.new(1, 0)
+    fovDotCorner.Parent = fovDot
+    fovCircle.Visible = false
+
+    local function isAimTeamBlocked(plr)
+        if not Config.pvpIgnoreTeam then return false end
+        local myTeam = LocalPlayer.Team and LocalPlayer.Team.Name
+        local theirTeam = plr.Team and plr.Team.Name
+        return myTeam == "Marines" and theirTeam == "Marines"
+    end
+
+    local function getPlayerAimPart(plr, preferPart)
+        local ch = plr and plr.Character
+        if not ch then return nil end
+        local hum = ch:FindFirstChildOfClass("Humanoid")
+        local hrp = ch:FindFirstChild("HumanoidRootPart")
+        if not (hum and hrp and hum.Health > 0) then return nil end
+        if preferPart ~= "HumanoidRootPart" then
+            local head = ch:FindFirstChild("Head")
+            if head and head:IsA("BasePart") then return head end
+        end
+        return hrp
+    end
+
+    local function getModelAimPart(model, preferPart)
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local hrp = model:FindFirstChild("HumanoidRootPart")
+        if not (hum and hrp and hum.Health > 0) then return nil end
+        if preferPart ~= "HumanoidRootPart" then
+            local head = model:FindFirstChild("Head")
+            if head and head:IsA("BasePart") then return head end
+        end
+        return hrp
+    end
+
+    -- SkillSetup cache: which skill ids of a tool ask for mouse/look direction
+    -- (only those may have a target-position Vector3 rewritten by Silent Aim).
+    local toolLookMapCache = setmetatable({}, { __mode = "k" })
+    local function getToolLookSkillMap(tool)
+        if not tool then return nil end
+        local cached = toolLookMapCache[tool]
+        if cached ~= nil then return cached or nil end
+        local map = nil
+        local ss = tool:FindFirstChild("SkillSetup")
+        if ss and ss:IsA("ModuleScript") then
+            local ok, tbl = pcall(require, ss)
+            if ok and type(tbl) == "table" and type(tbl.Skills) == "table" then
+                map = {}
+                for k, sk in pairs(tbl.Skills) do
+                    if type(sk) == "table" and (sk.SendMouse == true or sk.SendLook == true) then
+                        map[k] = true
+                    end
+                end
+            end
+        end
+        toolLookMapCache[tool] = map or false
+        return map
+    end
+
+    -- Silent Aim target: selected player if in range, otherwise nearest valid PvP player in range
     local function getSilentAimTargetPos()
         if not State.alive or not Config.pvpSilentAim then return nil, nil end
         local ch = LocalPlayer.Character
         local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-        if not hrp then return nil, nil end
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        if not (hrp and hum and hum.Health > 0) then return nil, nil end
         local myPos = hrp.Position
         local maxRange = tonumber(Config.pvpSilentRange) or 600
+        local preferPart = Config.aimbotPart or "Head"
+
+        local function validPlr(plr)
+            if not plr or plr == LocalPlayer then return false end
+            if plr:GetAttribute("PvPOff") == true then return false end
+            if isAimTeamBlocked(plr) then return false end
+            local part = getPlayerAimPart(plr, preferPart)
+            return part ~= nil
+        end
 
         local selName = Config.pvpTargetPlayer or "Auto Nearest"
         if selName ~= "" and selName ~= "Auto Nearest" then
             local exactPlr = resolvePlayerByNameOrQuery(selName, Config.pvpSearchPlayer)
-            local pch = exactPlr and exactPlr.Character
-            local phrp = pch and pch:FindFirstChild("HumanoidRootPart")
-            local phum = pch and pch:FindFirstChildOfClass("Humanoid")
-            if phrp and phum and phum.Health > 0 and (phrp.Position - myPos).Magnitude <= maxRange then
-                return phrp.Position, phrp
+            if exactPlr and validPlr(exactPlr) then
+                local part = getPlayerAimPart(exactPlr, preferPart)
+                if part and (part.Position - myPos).Magnitude <= maxRange then
+                    return part.Position, part
+                end
             end
             return nil, nil
         end
 
         local bestPos, bestPart, bestDist = nil, nil, maxRange
         for _, plr in ipairs(Players:GetPlayers()) do
-            if plr ~= LocalPlayer and plr.Character then
-                local okTeam = true
-                if Config.pvpIgnoreTeam and LocalPlayer.Team and plr.Team and LocalPlayer.Team.Name == "Marines" and plr.Team.Name == "Marines" then
-                    okTeam = false
-                end
-                if okTeam and plr:GetAttribute("PvPOff") ~= true then
-                    local pch = plr.Character
-                    local phrp = pch:FindFirstChild("HumanoidRootPart")
-                    local phum = pch:FindFirstChildOfClass("Humanoid")
-                    if phrp and phum and phum.Health > 0 then
-                        local d = (phrp.Position - myPos).Magnitude
-                        if d < bestDist then
-                            bestDist = d
-                            bestPos = phrp.Position
-                            bestPart = phrp
-                        end
+            if validPlr(plr) then
+                local part = getPlayerAimPart(plr, preferPart)
+                if part then
+                    local d = (part.Position - myPos).Magnitude
+                    if d < bestDist then
+                        bestDist = d
+                        bestPos = part.Position
+                        bestPart = part
                     end
                 end
             end
@@ -6153,52 +6323,147 @@ do (function()
         return bestPos, bestPart
     end
 
-    if not genv.__prSilentHooked and type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
-        genv.__prSilentHooked = true
-        local wrap = (type(newcclosure) == "function") and newcclosure or function(f) return f end
-        local oldNamecall
-        oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
-            if getnamecallmethod() == "FireServer" and genv.__prSilentActive and genv.__prSilentPos then
-                if typeof(self) == "Instance" and self.ClassName == "RemoteEvent" then
-                    local p = self.Parent
-                    local isToolRem = p and (p.ClassName == "Tool" or (p.Parent and p.Parent.ClassName == "Tool"))
-                    if isToolRem then
-                        local nArgs = select("#", ...)
-                        local args = { ... }
-                        local changed = false
-                        local tPos = genv.__prSilentPos
-                        local myPos = genv.__prSelfPos
-                        for i = 1, nArgs do
-                            local v = args[i]
-                            if typeof(v) == "Vector3" then
-                                if myPos and math.abs(v.Magnitude - 1) < 0.08 then
-                                    local dir = tPos - myPos
-                                    if dir.Magnitude > 0.05 then
-                                        args[i] = dir.Unit
-                                        changed = true
-                                    end
-                                elseif myPos and (v - myPos).Magnitude > 20 then
-                                    args[i] = tPos
-                                    changed = true
-                                end
-                            elseif typeof(v) == "CFrame" then
-                                args[i] = CFrame.new(tPos)
-                                changed = true
-                            end
-                        end
-                        if changed then
-                            if nArgs == 1 then return oldNamecall(self, args[1])
-                            elseif nArgs == 2 then return oldNamecall(self, args[1], args[2])
-                            elseif nArgs == 3 then return oldNamecall(self, args[1], args[2], args[3])
-                            elseif nArgs == 4 then return oldNamecall(self, args[1], args[2], args[3], args[4])
-                            elseif nArgs == 5 then return oldNamecall(self, args[1], args[2], args[3], args[4], args[5])
-                            else return oldNamecall(self, unpack(args, 1, nArgs)) end
+    -- Aimbot target: closest to the crosshair inside the FOV circle + world range
+    local function findAimbotTarget(cam, hrp)
+        if not cam then return nil end
+        local myPos = hrp.Position
+        local maxRange = tonumber(Config.aimbotRange) or 250
+        local fov = math.clamp(tonumber(Config.aimbotFov) or 160, 1, 4000)
+        local vp = cam.ViewportSize
+        local cx, cy = vp.X * 0.5, vp.Y * 0.5
+        local preferPart = Config.aimbotPart or "Head"
+
+        local function consider(part)
+            if not part then return nil end
+            local dist = (part.Position - myPos).Magnitude
+            if dist > maxRange or dist < 1 then return nil end
+            local sp = cam:WorldToViewportPoint(part.Position)
+            if sp.Z <= 0 then return nil end
+            local dx, dy = sp.X - cx, sp.Y - cy
+            local sd = math.sqrt(dx * dx + dy * dy)
+            if sd > fov then return nil end
+            return sd
+        end
+
+        -- Selected player gets priority if they are inside the FOV circle
+        local selName = Config.pvpTargetPlayer or "Auto Nearest"
+        if selName ~= "" and selName ~= "Auto Nearest" then
+            local exactPlr = resolvePlayerByNameOrQuery(selName, Config.pvpSearchPlayer)
+            if exactPlr and exactPlr ~= LocalPlayer and exactPlr:GetAttribute("PvPOff") ~= true and not isAimTeamBlocked(exactPlr) then
+                local part = getPlayerAimPart(exactPlr, preferPart)
+                if part and consider(part) then return part end
+            end
+        end
+
+        local bestPart, bestScore = nil, math.huge
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and plr:GetAttribute("PvPOff") ~= true and not isAimTeamBlocked(plr) then
+                local part = getPlayerAimPart(plr, preferPart)
+                local score = consider(part)
+                if score and score < bestScore then
+                    bestScore = score
+                    bestPart = part
+                end
+            end
+        end
+        if Config.aimbotTargets == "Players + Mobs" then
+            local enemies = workspace:FindFirstChild("Enemies")
+            if enemies then
+                for _, m in ipairs(enemies:GetChildren()) do
+                    if m:IsA("Model") then
+                        local part = getModelAimPart(m, preferPart)
+                        local score = consider(part)
+                        if score and score < bestScore then
+                            bestScore = score
+                            bestPart = part
                         end
                     end
                 end
             end
+        end
+        return bestPart
+    end
+
+    -- =====================================================================
+    --  Safe Silent Aim hook (v2) — replaces the old global arg rewriter.
+    --  Fixes mobile controls dying while a target is in range:
+    --   * only FireServer calls on remotes inside the EQUIPPED Tool are touched
+    --   * M1 attacks (CM1 / SM1), dodge, skills without a direction, GUI and
+    --     movement remotes pass straight through untouched
+    --   * CFrame args are never rewritten (old code replaced every CFrame)
+    --   * everything is pcall-guarded and falls back to the original call
+    --   * plain Lua closure (no newcclosure) so yielding calls still work
+    -- =====================================================================
+    if not genv.__prSA2Hooked and type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
+        genv.__prSA2Hooked = true
+        local SKIP_IDS = { CM1 = true, SM1 = true, CancelHold = true }
+
+        local function buildSilentArgs(self, ...)
+            local G = genv
+            if not G.__prSA2Active or not G.__prSA2Pos then return false end
+            if typeof(self) ~= "Instance" or self.ClassName ~= "RemoteEvent" then return false end
+            local ch = LocalPlayer.Character
+            if not ch then return false end
+            local par = self.Parent
+            local tool = nil
+            if par then
+                if par:IsA("Tool") then tool = par
+                elseif par.Parent and par.Parent:IsA("Tool") then tool = par.Parent end
+            end
+            if not tool or tool.Parent ~= ch then return false end
+            if G.__prSA2Tool and tool ~= G.__prSA2Tool then return false end
+            local n = select("#", ...)
+            if n == 0 then return false end
+            local first = select(1, ...)
+            if type(first) ~= "string" or SKIP_IDS[first] then return false end
+
+            local tPos = G.__prSA2Pos
+            local origin = G.__prSA2Origin or G.__prSA2Root
+            local rootPos = G.__prSA2Root or origin
+            if not origin then return false end
+            local dir = tPos - origin
+            if dir.Magnitude < 0.05 then return false end
+            dir = dir.Unit
+
+            -- Only skills declared SendMouse/SendLook may have a far target position rewritten
+            local allowPos = (G.__prSA2LookSkills ~= nil) and (G.__prSA2LookSkills[first] == true)
+
+            local args = table.pack(...)
+            local changed = false
+            for i = 1, n do
+                local v = args[i]
+                if typeof(v) == "Vector3" then
+                    if math.abs(v.Magnitude - 1) < 0.08 then
+                        args[i] = dir
+                        changed = true
+                    elseif allowPos and (v - rootPos).Magnitude > 20 and (v - tPos).Magnitude > 1.5 then
+                        args[i] = tPos
+                        changed = true
+                    end
+                end
+            end
+            if not changed then return false end
+            return true, args, n
+        end
+
+        local oldNamecall
+        local function silentNamecall(self, ...)
+            local method = getnamecallmethod()
+            if method == "FireServer" then
+                local ok, changed, args, n = pcall(buildSilentArgs, self, ...)
+                if ok and changed and args then
+                    return oldNamecall(self, table.unpack(args, 1, n))
+                end
+            end
             return oldNamecall(self, ...)
-        end))
+        end
+        local okHook, resHook = pcall(function() return hookmetamethod(game, "__namecall", silentNamecall) end)
+        if okHook and type(resHook) == "function" then
+            oldNamecall = resHook
+        else
+            local wrap = (type(newcclosure) == "function") and newcclosure or function(f) return f end
+            oldNamecall = hookmetamethod(game, "__namecall", wrap(silentNamecall))
+        end
     end
 
     local lastAutoPvpAt = 0
@@ -6233,30 +6498,97 @@ do (function()
         task.spawn(ensurePvpEnabled, true)
     end
 
+    -- =====================================================================
+    --  Aimbot camera lock + FOV visual (runs after the default camera update)
+    -- =====================================================================
+    local aimRot = nil
+    local function updateFovVisual(cam)
+        local show = (Config.aimbotEnabled == true) and (Config.aimbotShowFov ~= false)
+        if not show or not cam then
+            if fovCircle.Visible then fovCircle.Visible = false end
+            return
+        end
+        local vp = cam.ViewportSize
+        local fov = math.clamp(tonumber(Config.aimbotFov) or 160, 20, 3000)
+        fovCircle.Visible = true
+        fovCircle.Position = UDim2.fromOffset(vp.X * 0.5, vp.Y * 0.5)
+        fovCircle.Size = UDim2.fromOffset(fov * 2, fov * 2)
+    end
+
+    pcall(function()
+        RunService:BindToRenderStep("_PR_Aimbot", Enum.RenderPriority.Camera.Value + 1, function(dt)
+            if not State.alive then return end
+            local cam = workspace.CurrentCamera
+            updateFovVisual(cam)
+            if not Config.aimbotEnabled then
+                aimRot = nil
+                return
+            end
+            if not cam then return end
+            local ch = LocalPlayer.Character
+            local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+            local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+            if not (hum and hum.Health > 0 and hrp) then
+                aimRot = nil
+                return
+            end
+            local part = findAimbotTarget(cam, hrp)
+            if not part then
+                aimRot = nil
+                return
+            end
+            local baseCF = cam.CFrame
+            local wantRot = CFrame.lookAt(baseCF.Position, part.Position).Rotation
+            if not aimRot then aimRot = baseCF.Rotation end
+            local smooth = tonumber(Config.aimbotSmoothness) or 3
+            if smooth <= 1.05 then
+                aimRot = wantRot
+            else
+                local alpha = 1 - math.exp(-(dt * 18) / math.max(smooth, 0.5))
+                aimRot = aimRot:Lerp(wantRot, math.clamp(alpha, 0.01, 1))
+            end
+            cam.CFrame = CFrame.new(baseCF.Position) * aimRot
+        end)
+    end)
+
+    -- =====================================================================
+    --  Heartbeat: Silent Aim target feed, Auto PvP, Follow Player
+    -- =====================================================================
     table.insert(State.conns, RunService.Heartbeat:Connect(function()
         if not State.alive then return end
         local now = os.clock()
+
+        -- Keep any old (legacy) silent aim hook from an earlier execution completely inert
+        genv.__prSilentActive = false
 
         if Config.pvpSilentAim then
             local sPos, sPart = getSilentAimTargetPos()
             local chS = LocalPlayer.Character
             local hrpS = chS and chS:FindFirstChild("HumanoidRootPart")
+            local headS = chS and chS:FindFirstChild("Head")
             if sPos and sPart and hrpS then
-                genv.__prSilentActive = true
-                genv.__prSilentPos = sPos
-                genv.__prSilentPart = sPart
-                genv.__prSelfPos = hrpS.Position
+                genv.__prSA2Active = true
+                genv.__prSA2Pos = sPos
+                genv.__prSA2Root = hrpS.Position
+                genv.__prSA2Origin = (headS and headS.Position) or hrpS.Position
+                local toolS = chS:FindFirstChildOfClass("Tool")
+                genv.__prSA2Tool = toolS
+                genv.__prSA2LookSkills = toolS and getToolLookSkillMap(toolS) or nil
             else
-                genv.__prSilentActive = false
-                genv.__prSilentPos = nil
-                genv.__prSilentPart = nil
-                genv.__prSelfPos = nil
+                genv.__prSA2Active = false
+                genv.__prSA2Pos = nil
+                genv.__prSA2Origin = nil
+                genv.__prSA2Root = nil
+                genv.__prSA2Tool = nil
+                genv.__prSA2LookSkills = nil
             end
-        elseif genv.__prSilentActive then
-            genv.__prSilentActive = false
-            genv.__prSilentPos = nil
-            genv.__prSilentPart = nil
-            genv.__prSelfPos = nil
+        elseif genv.__prSA2Active then
+            genv.__prSA2Active = false
+            genv.__prSA2Pos = nil
+            genv.__prSA2Origin = nil
+            genv.__prSA2Root = nil
+            genv.__prSA2Tool = nil
+            genv.__prSA2LookSkills = nil
         end
 
         if Config.autoEnablePvp and LocalPlayer:GetAttribute("PvPOff") == true and (now - lastAutoPvpAt) >= 1.5 then
@@ -6328,7 +6660,22 @@ local function stopRuntimeLoopsAndVisuals()
     gClean.__prSilentPart = nil
     gClean.__prSkillAim = false
     gClean.__prSilentScreen = nil
+    gClean.__prSA2Active = false
+    gClean.__prSA2Pos = nil
+    gClean.__prSA2Origin = nil
+    gClean.__prSA2Root = nil
+    gClean.__prSA2Tool = nil
+    gClean.__prSA2LookSkills = nil
     pcall(function() RunService:UnbindFromRenderStep("_PR_PvP_Aimlock") end)
+    pcall(function() RunService:UnbindFromRenderStep("_PR_Aimbot") end)
+    if State.aimFovGui then
+        pcall(function() State.aimFovGui:Destroy() end)
+        State.aimFovGui = nil
+    end
+    pcall(function()
+        local staleFov = GuiRoot:FindFirstChild("_PR_AimbotFov")
+        if staleFov then staleFov:Destroy() end
+    end)
     destroyHoverPad()
     destroyWaterFloor()
     setCharNoclip(LocalPlayer.Character, false)
@@ -6398,6 +6745,8 @@ _GENV.__prCleanup = function()
     Config.espHighlights = false
     Config.autoEnablePvp = false
     Config.autoFarmPvp = false
+    Config.pvpSilentAim = false
+    Config.aimbotEnabled = false
     Config.tpFollowPlayer = false
     Config.walkOnWater = false
     Config.noclip = false
