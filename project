@@ -6155,43 +6155,46 @@ do (function()
 
     if not genv.__prSilentHooked and type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
         genv.__prSilentHooked = true
+        local wrap = (type(newcclosure) == "function") and newcclosure or function(f) return f end
         local oldNamecall
-        oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+        oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
             local method = getnamecallmethod()
             if (method == "FireServer" or method == "InvokeServer") and genv.__prSilentActive and genv.__prSilentPos then
-                local rName = typeof(self) == "Instance" and self.Name or ""
-                if rName ~= "TeamChosen" and rName ~= "QuestRequest" and rName ~= "RequestAddStat" and rName ~= "AddStat" then
-                    local nArgs = select("#", ...)
-                    local args = { ... }
-                    local changed = false
-                    local tPos = genv.__prSilentPos
-                    local ch = LocalPlayer.Character
-                    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-                    for i = 1, nArgs do
-                        local v = args[i]
-                        if typeof(v) == "Vector3" then
-                            if hrp and math.abs(v.Magnitude - 1) < 0.08 then
-                                local dir = tPos - hrp.Position
-                                if dir.Magnitude > 0.05 then
-                                    args[i] = dir.Unit
+                if typeof(self) == "Instance" and (self:IsA("RemoteEvent") or self:IsA("RemoteFunction")) then
+                    local rName = self.Name
+                    if rName ~= "TeamChosen" and rName ~= "QuestRequest" and rName ~= "RequestAddStat" and rName ~= "AddStat" then
+                        local nArgs = select("#", ...)
+                        local args = { ... }
+                        local changed = false
+                        local tPos = genv.__prSilentPos
+                        local ch = LocalPlayer.Character
+                        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+                        for i = 1, nArgs do
+                            local v = args[i]
+                            if typeof(v) == "Vector3" then
+                                if hrp and math.abs(v.Magnitude - 1) < 0.08 then
+                                    local dir = tPos - hrp.Position
+                                    if dir.Magnitude > 0.05 then
+                                        args[i] = dir.Unit
+                                        changed = true
+                                    end
+                                elseif v.Magnitude > 5 then
+                                    args[i] = tPos
                                     changed = true
                                 end
-                            elseif v.Magnitude > 5 then
-                                args[i] = tPos
+                            elseif typeof(v) == "CFrame" then
+                                args[i] = CFrame.new(tPos)
                                 changed = true
                             end
-                        elseif typeof(v) == "CFrame" then
-                            args[i] = CFrame.new(tPos)
-                            changed = true
                         end
-                    end
-                    if changed then
-                        return oldNamecall(self, table.unpack(args, 1, nArgs))
+                        if changed then
+                            return oldNamecall(self, table.unpack(args, 1, nArgs))
+                        end
                     end
                 end
             end
             return oldNamecall(self, ...)
-        end)
+        end))
     end
 
     local lastAutoPvpAt = 0
