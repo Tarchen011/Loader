@@ -1098,8 +1098,18 @@ local Window = NovaUI:CreateWindow({
 
 task.defer(function()
     pcall(function()
+        local isTouchOnly = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
         for _, g in ipairs(GuiRoot:GetDescendants()) do
-            if g:IsA("ImageLabel") and tostring(g.Image):find("137542403569641", 1, true) then
+            if isTouchOnly and g:IsA("CanvasGroup") and g.Name == "Main" and g.Size.X.Offset >= 650 then
+                g.Size = UDim2.new(0, 480, 0, 290)
+                if g.Parent then
+                    local sh = g.Parent:FindFirstChild("Shadow")
+                    if sh and sh:IsA("GuiObject") then
+                        sh.Size = UDim2.new(0, 492, 0, 302)
+                        sh.Active = false
+                    end
+                end
+            elseif g:IsA("ImageLabel") and tostring(g.Image):find("137542403569641", 1, true) then
                 g.Size = UDim2.fromScale(1, 1)
                 g.Position = UDim2.fromScale(0, 0)
                 g.AnchorPoint = Vector2.new(0, 0)
