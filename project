@@ -1098,18 +1098,8 @@ local Window = NovaUI:CreateWindow({
 
 task.defer(function()
     pcall(function()
-        local isTouchOnly = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
         for _, g in ipairs(GuiRoot:GetDescendants()) do
-            if isTouchOnly and g:IsA("CanvasGroup") and g.Name == "Main" and g.Size.X.Offset >= 650 then
-                g.Size = UDim2.new(0, 480, 0, 290)
-                if g.Parent then
-                    local sh = g.Parent:FindFirstChild("Shadow")
-                    if sh and sh:IsA("GuiObject") then
-                        sh.Size = UDim2.new(0, 492, 0, 302)
-                        sh.Active = false
-                    end
-                end
-            elseif g:IsA("ImageLabel") and tostring(g.Image):find("137542403569641", 1, true) then
+            if g:IsA("ImageLabel") and tostring(g.Image):find("137542403569641", 1, true) then
                 g.Size = UDim2.fromScale(1, 1)
                 g.Position = UDim2.fromScale(0, 0)
                 g.AnchorPoint = Vector2.new(0, 0)
@@ -6166,13 +6156,12 @@ do (function()
     if not genv.__prSilentHooked and type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
         genv.__prSilentHooked = true
         local wrap = (type(newcclosure) == "function") and newcclosure or function(f) return f end
-        local unpackFn = unpack or table.unpack
         local oldNamecall
         oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
             local method = getnamecallmethod()
-            if (method == "FireServer" or method == "InvokeServer") and genv.__prSilentActive and genv.__prSilentPos then
+            if method == "FireServer" and genv.__prSilentActive and genv.__prSilentPos then
                 local ch = LocalPlayer.Character
-                if ch and typeof(self) == "Instance" and self:IsDescendantOf(ch) and (self:IsA("RemoteEvent") or self:IsA("RemoteFunction")) then
+                if ch and typeof(self) == "Instance" and self:IsA("RemoteEvent") and self:IsDescendantOf(ch) then
                     local nArgs = select("#", ...)
                     local args = { ... }
                     local changed = false
@@ -6197,7 +6186,12 @@ do (function()
                         end
                     end
                     if changed then
-                        return oldNamecall(self, unpackFn(args, 1, nArgs))
+                        if nArgs == 1 then return oldNamecall(self, args[1])
+                        elseif nArgs == 2 then return oldNamecall(self, args[1], args[2])
+                        elseif nArgs == 3 then return oldNamecall(self, args[1], args[2], args[3])
+                        elseif nArgs == 4 then return oldNamecall(self, args[1], args[2], args[3], args[4])
+                        elseif nArgs == 5 then return oldNamecall(self, args[1], args[2], args[3], args[4], args[5])
+                        else return oldNamecall(self, unpack(args, 1, nArgs)) end
                     end
                 end
             end
