@@ -167,6 +167,8 @@ local DefaultConfig = {
     espShowTool = true,
     autoEnablePvp = true,
     autoFarmPvp = false,
+    pvpSilentAim = false,
+    pvpSilentRange = 600,
     pvpTargetPlayer = "Auto Nearest",
     pvpSearchPlayer = "",
     pvpIgnoreTeam = true,
@@ -3201,6 +3203,21 @@ State.ui.autoEnablePvp = _PR_UI.PvpLeft:NewToggle({
         notify("Auto PvP", v and "Auto Enable PvP ON (re-enables after combat death)" or "Auto Enable PvP OFF", 2.5)
     end,
 })
+State.ui.pvpSilentAim = _PR_UI.PvpLeft:NewToggle({
+    Title = "Silent Aim (Skills)",
+    Default = Config.pvpSilentAim,
+    Callback = function(v)
+        Config.pvpSilentAim = v
+        notify("Silent Aim", v and "Silent Aim ON — skills will aim at target player" or "Silent Aim OFF", 2.5)
+    end,
+})
+State.ui.pvpSilentRange = _PR_UI.PvpLeft:NewSlider({
+    Title = "Silent Aim Range",
+    Min = 100,
+    Max = 1500,
+    Default = Config.pvpSilentRange,
+    Callback = function(v) Config.pvpSilentRange = v end,
+})
 State.ui.pvpWeaponStyle = _PR_UI.PvpLeft:NewDropdown({
     Title = "Weapon Style",
     Data = { "Melee", "Sword", "Melee + Sword", "All M1 (Swap)", "Blox Fruit", "Gun" },
@@ -6090,6 +6107,92 @@ do (function()
     genv.__prSilentScreen = nil
     pcall(function() RunService:UnbindFromRenderStep("_PR_PvP_Aimlock") end)
 
+    -- Silent Aim (Skills): hooks FireServer/InvokeServer aim Vector3/CFrame args toward nearest/selected PvP target
+    local function getSilentAimTargetPos()
+        if not State.alive or not Config.pvpSilentAim then return nil, nil end
+        local ch = LocalPlayer.Character
+        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+        if not hrp then return nil, nil end
+        local myPos = hrp.Position
+        local maxRange = tonumber(Config.pvpSilentRange) or 600
+
+        local selName = Config.pvpTargetPlayer or "Auto Nearest"
+        if selName ~= "" and selName ~= "Auto Nearest" then
+            local exactPlr = resolvePlayerByNameOrQuery(selName, Config.pvpSearchPlayer)
+            local pch = exactPlr and exactPlr.Character
+            local phrp = pch and pch:FindFirstChild("HumanoidRootPart")
+            local phum = pch and pch:FindFirstChildOfClass("Humanoid")
+            if phrp and phum and phum.Health > 0 and (phrp.Position - myPos).Magnitude <= maxRange then
+                return phrp.Position, phrp
+            end
+            return nil, nil
+        end
+
+        local bestPos, bestPart, bestDist = nil, nil, maxRange
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and plr.Character then
+                local okTeam = true
+                if Config.pvpIgnoreTeam and LocalPlayer.Team and plr.Team and LocalPlayer.Team.Name == "Marines" and plr.Team.Name == "Marines" then
+                    okTeam = false
+                end
+                if okTeam and plr:GetAttribute("PvPOff") ~= true then
+                    local pch = plr.Character
+                    local phrp = pch:FindFirstChild("HumanoidRootPart")
+                    local phum = pch:FindFirstChildOfClass("Humanoid")
+                    if phrp and phum and phum.Health > 0 then
+                        local d = (phrp.Position - myPos).Magnitude
+                        if d < bestDist then
+                            bestDist = d
+                            bestPos = phrp.Position
+                            bestPart = phrp
+                        end
+                    end
+                end
+            end
+        end
+        return bestPos, bestPart
+    end
+
+    if not genv.__prSilentHooked and type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
+        genv.__prSilentHooked = true
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+            local method = getnamecallmethod()
+            if (method == "FireServer" or method == "InvokeServer") and genv.__prSilentActive and genv.__prSilentPos then
+                local rName = typeof(self) == "Instance" and self.Name or ""
+                if rName ~= "TeamChosen" and rName ~= "QuestRequest" and rName ~= "RequestAddStat" and rName ~= "AddStat" then
+                    local args = { ... }
+                    local changed = false
+                    local tPos = genv.__prSilentPos
+                    local ch = LocalPlayer.Character
+                    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+                    for i, v in ipairs(args) do
+                        if typeof(v) == "Vector3" then
+                            -- If it's a unit direction vector (magnitude ~ 1), replace with direction toward target; otherwise replace with target position
+                            if hrp and math.abs(v.Magnitude - 1) < 0.08 then
+                                local dir = tPos - hrp.Position
+                                if dir.Magnitude > 0.05 then
+                                    args[i] = dir.Unit
+                                    changed = true
+                                end
+                            elseif v.Magnitude > 5 then
+                                args[i] = tPos
+                                changed = true
+                            end
+                        elseif typeof(v) == "CFrame" then
+                            args[i] = CFrame.new(tPos)
+                            changed = true
+                        end
+                    end
+                    if changed then
+                        return oldNamecall(self, unpack(args))
+                    end
+                end
+            end
+            return oldNamecall(self, ...)
+        end)
+    end
+
     local lastAutoPvpAt = 0
     local function ensurePvpEnabled(force)
         if not State.alive or not Config.autoEnablePvp then return false end
@@ -6125,6 +6228,23 @@ do (function()
     table.insert(State.conns, RunService.Heartbeat:Connect(function()
         if not State.alive then return end
         local now = os.clock()
+
+        if Config.pvpSilentAim then
+            local sPos, sPart = getSilentAimTargetPos()
+            if sPos and sPart then
+                genv.__prSilentActive = true
+                genv.__prSilentPos = sPos
+                genv.__prSilentPart = sPart
+            else
+                genv.__prSilentActive = false
+                genv.__prSilentPos = nil
+                genv.__prSilentPart = nil
+            end
+        elseif genv.__prSilentActive then
+            genv.__prSilentActive = false
+            genv.__prSilentPos = nil
+            genv.__prSilentPart = nil
+        end
 
         if Config.autoEnablePvp and LocalPlayer:GetAttribute("PvPOff") == true and (now - lastAutoPvpAt) >= 1.5 then
             task.spawn(ensurePvpEnabled, false)
