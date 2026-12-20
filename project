@@ -6158,27 +6158,26 @@ do (function()
         local wrap = (type(newcclosure) == "function") and newcclosure or function(f) return f end
         local oldNamecall
         oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
-            local method = getnamecallmethod()
-            if method == "FireServer" and genv.__prSilentActive and genv.__prSilentPos then
+            if getnamecallmethod() == "FireServer" and genv.__prSilentActive and genv.__prSilentPos then
                 if typeof(self) == "Instance" and self.ClassName == "RemoteEvent" then
-                    local rName = self.Name
-                    if rName ~= "TeamChosen" and rName ~= "QuestRequest" and rName ~= "RequestAddStat" and rName ~= "AddStat" then
+                    local p = self.Parent
+                    local isToolRem = p and (p.ClassName == "Tool" or (p.Parent and p.Parent.ClassName == "Tool"))
+                    if isToolRem then
                         local nArgs = select("#", ...)
                         local args = { ... }
                         local changed = false
                         local tPos = genv.__prSilentPos
-                        local ch = LocalPlayer.Character
-                        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+                        local myPos = genv.__prSelfPos
                         for i = 1, nArgs do
                             local v = args[i]
                             if typeof(v) == "Vector3" then
-                                if hrp and math.abs(v.Magnitude - 1) < 0.08 then
-                                    local dir = tPos - hrp.Position
+                                if myPos and math.abs(v.Magnitude - 1) < 0.08 then
+                                    local dir = tPos - myPos
                                     if dir.Magnitude > 0.05 then
                                         args[i] = dir.Unit
                                         changed = true
                                     end
-                                elseif v.Magnitude > 5 then
+                                elseif myPos and (v - myPos).Magnitude > 20 then
                                     args[i] = tPos
                                     changed = true
                                 end
@@ -6240,19 +6239,24 @@ do (function()
 
         if Config.pvpSilentAim then
             local sPos, sPart = getSilentAimTargetPos()
-            if sPos and sPart then
+            local chS = LocalPlayer.Character
+            local hrpS = chS and chS:FindFirstChild("HumanoidRootPart")
+            if sPos and sPart and hrpS then
                 genv.__prSilentActive = true
                 genv.__prSilentPos = sPos
                 genv.__prSilentPart = sPart
+                genv.__prSelfPos = hrpS.Position
             else
                 genv.__prSilentActive = false
                 genv.__prSilentPos = nil
                 genv.__prSilentPart = nil
+                genv.__prSelfPos = nil
             end
         elseif genv.__prSilentActive then
             genv.__prSilentActive = false
             genv.__prSilentPos = nil
             genv.__prSilentPart = nil
+            genv.__prSelfPos = nil
         end
 
         if Config.autoEnablePvp and LocalPlayer:GetAttribute("PvPOff") == true and (now - lastAutoPvpAt) >= 1.5 then
