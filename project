@@ -6161,14 +6161,15 @@ do (function()
             if (method == "FireServer" or method == "InvokeServer") and genv.__prSilentActive and genv.__prSilentPos then
                 local rName = typeof(self) == "Instance" and self.Name or ""
                 if rName ~= "TeamChosen" and rName ~= "QuestRequest" and rName ~= "RequestAddStat" and rName ~= "AddStat" then
+                    local nArgs = select("#", ...)
                     local args = { ... }
                     local changed = false
                     local tPos = genv.__prSilentPos
                     local ch = LocalPlayer.Character
                     local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-                    for i, v in ipairs(args) do
+                    for i = 1, nArgs do
+                        local v = args[i]
                         if typeof(v) == "Vector3" then
-                            -- If it's a unit direction vector (magnitude ~ 1), replace with direction toward target; otherwise replace with target position
                             if hrp and math.abs(v.Magnitude - 1) < 0.08 then
                                 local dir = tPos - hrp.Position
                                 if dir.Magnitude > 0.05 then
@@ -6185,7 +6186,7 @@ do (function()
                         end
                     end
                     if changed then
-                        return oldNamecall(self, unpack(args))
+                        return oldNamecall(self, table.unpack(args, 1, nArgs))
                     end
                 end
             end
