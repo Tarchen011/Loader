@@ -6160,38 +6160,41 @@ do (function()
         oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
             local method = getnamecallmethod()
             if method == "FireServer" and genv.__prSilentActive and genv.__prSilentPos then
-                local ch = LocalPlayer.Character
-                if ch and typeof(self) == "Instance" and self:IsA("RemoteEvent") and self:IsDescendantOf(ch) then
-                    local nArgs = select("#", ...)
-                    local args = { ... }
-                    local changed = false
-                    local tPos = genv.__prSilentPos
-                    local hrp = ch:FindFirstChild("HumanoidRootPart")
-                    for i = 1, nArgs do
-                        local v = args[i]
-                        if typeof(v) == "Vector3" then
-                            if hrp and math.abs(v.Magnitude - 1) < 0.08 then
-                                local dir = tPos - hrp.Position
-                                if dir.Magnitude > 0.05 then
-                                    args[i] = dir.Unit
+                if typeof(self) == "Instance" and self.ClassName == "RemoteEvent" then
+                    local rName = self.Name
+                    if rName ~= "TeamChosen" and rName ~= "QuestRequest" and rName ~= "RequestAddStat" and rName ~= "AddStat" then
+                        local nArgs = select("#", ...)
+                        local args = { ... }
+                        local changed = false
+                        local tPos = genv.__prSilentPos
+                        local ch = LocalPlayer.Character
+                        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+                        for i = 1, nArgs do
+                            local v = args[i]
+                            if typeof(v) == "Vector3" then
+                                if hrp and math.abs(v.Magnitude - 1) < 0.08 then
+                                    local dir = tPos - hrp.Position
+                                    if dir.Magnitude > 0.05 then
+                                        args[i] = dir.Unit
+                                        changed = true
+                                    end
+                                elseif v.Magnitude > 5 then
+                                    args[i] = tPos
                                     changed = true
                                 end
-                            elseif v.Magnitude > 5 then
-                                args[i] = tPos
+                            elseif typeof(v) == "CFrame" then
+                                args[i] = CFrame.new(tPos)
                                 changed = true
                             end
-                        elseif typeof(v) == "CFrame" then
-                            args[i] = CFrame.new(tPos)
-                            changed = true
                         end
-                    end
-                    if changed then
-                        if nArgs == 1 then return oldNamecall(self, args[1])
-                        elseif nArgs == 2 then return oldNamecall(self, args[1], args[2])
-                        elseif nArgs == 3 then return oldNamecall(self, args[1], args[2], args[3])
-                        elseif nArgs == 4 then return oldNamecall(self, args[1], args[2], args[3], args[4])
-                        elseif nArgs == 5 then return oldNamecall(self, args[1], args[2], args[3], args[4], args[5])
-                        else return oldNamecall(self, unpack(args, 1, nArgs)) end
+                        if changed then
+                            if nArgs == 1 then return oldNamecall(self, args[1])
+                            elseif nArgs == 2 then return oldNamecall(self, args[1], args[2])
+                            elseif nArgs == 3 then return oldNamecall(self, args[1], args[2], args[3])
+                            elseif nArgs == 4 then return oldNamecall(self, args[1], args[2], args[3], args[4])
+                            elseif nArgs == 5 then return oldNamecall(self, args[1], args[2], args[3], args[4], args[5])
+                            else return oldNamecall(self, unpack(args, 1, nArgs)) end
+                        end
                     end
                 end
             end
